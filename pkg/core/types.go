@@ -15,7 +15,17 @@ type EvictionPolicyTypeEnum struct {
 	RANDOM,
 	LRU,
 	MRU,
-	TLRU EvictionPolicyType
+	TLRU,
+	CLOCK,
+	CLOCK_PRO,
+	LFU,
+	LFUDA,
+	SLRU,
+	TWO_Q,
+	ARC,
+	CAR,
+	W_TINYLFU,
+	S3_FIFO EvictionPolicyType
 }
 
 // WriteMode controls how cache writes propagate between L1 and L2.

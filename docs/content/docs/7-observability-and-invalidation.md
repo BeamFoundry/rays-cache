@@ -1,0 +1,128 @@
+---
+title: "Observability & Invalidation"
+weight: 7
+---
+
+# Observability & Invalidation
+
+## 1. Built-in Statistics (`CacheStatsSnapshot`)
+
+Every `Cache` and `CacheManager` exposes lock-free atomic counters via `Stats()`:
+
+```go
+snap := userCache.Stats()
+fmt.Printf(
+    "L1 hit ratio: %.2f%%, L2 hit ratio: %.2f%%, overall: %.2f%%, entries: %d, cost: %d\n",
+    snap.L1HitRatio()*100,
+    snap.L2HitRatio()*100,
+    snap.OverallHitRatio()*100,
+    snap.Entries,
+    snap.Cost,
+)
+
+// Aggregate stats across all registered caches:
+allStats := cacheManager.Stats()
+```
+
+Available counters on `CacheStatsSnapshot`:
+`L1Hits`, `L1Misses`, `L2Hits`, `L2Misses`, `Loads`, `LoadErrors`, `L2Errors`, `Sets`, `Deletes`, `Clears`, `Evictions`, `Expirations`, `Entries`, `Cost`.
+
+---
+
+## 2. Custom Event Listeners (`CacheEventListener`)
+
+Implement `CacheEventListener` (embedding `NoopCacheEventListener` to override only the hooks you care about) as a Rays Beam — `DefaultCacheManager` automatically discovers and attaches every `CacheEventListener` Beam in the container:
+
+```go
+type AuditCacheListener struct {
+    Component
+    NoopCacheEventListener
+}
+
+var _ CacheEventListener = &AuditCacheListener{}
+var _, _ = any(&AuditCacheListener{}).(Stereotype)
+
+func (l *AuditCacheListener) OnL2Error(ctx context.Context, ev *CacheEvent) {
+    // Alert or log L2 backend degradation
+}
+```
+
+Or attach listeners per cache programmatically with `WithEventListeners(listener)`.
+
+---
+
+## 3. OpenTelemetry Sub-Module (`pkg/contrib/otel`)
+
+Install and blank-import the independent OpenTelemetry sub-module:
+
+```bash
+go get github.com/BeamFoundry/rays-cache/pkg/contrib/otel
+```
+
+```go
+import _ "github.com/BeamFoundry/rays-cache/pkg/contrib/otel"
+```
+
+`OtelCacheEventListener` automatically uses any `otelmetric.MeterProvider` and `oteltrace.TracerProvider` Beams registered in the Rays container (falling back to global OpenTelemetry providers).
+
+### Configuration (`rays.cache.otel`)
+
+```yaml
+rays:
+  cache:
+    otel:
+      withoutMetrics: false   # Set true to disable OpenTelemetry counters
+      withoutTraces: false    # Set true to disable trace span events
+```
+
+### Emitted Metrics
+
+| Counter | Attributes |
+| :--- | :--- |
+| `rays.cache.hits` | `cache.name`, `cache.tier` (`L1` / `L2`) |
+| `rays.cache.misses` | `cache.name`, `cache.tier` |
+| `rays.cache.sets` | `cache.name`, `cache.tier` |
+| `rays.cache.evictions` | `cache.name`, `cache.tier`, `cache.reason` |
+| `rays.cache.deletes` | `cache.name`, `cache.tier` |
+| `rays.cache.clears` | `cache.name`, `cache.tier` |
+| `rays.cache.l2.errors` | `cache.name`, `cache.tier` |
+
+### Tracing Behavior
+- When `ctx` contains an active **recording** span (`span.IsRecording()`), `OtelCacheEventListener` attaches lightweight span events (`cache.hit`, `cache.miss`, `cache.set`, `cache.evict`, `cache.delete`, `cache.clear`, `cache.l2.error`) directly to the parent span.
+- When no recording span is present in `ctx`, it falls back to starting and ending a short span on the configured tracer.
+
+---
+
+## 4. Cross-Instance L1 Invalidation (`InvalidationBus`)
+
+When multiple application instances each maintain a local L1 cache in front of a shared database or L2 store, an instance mutating or clearing data can broadcast an `InvalidationEvent` so peer instances evict their stale L1 entries immediately.
+
+### How It Works
+
+1. Provide a Rays Beam implementing `InvalidationBus`:
+   ```go
+   type InvalidationBus interface {
+       Publish(ctx context.Context, event *InvalidationEvent) Error
+       Subscribe(handler func(context.Context, *InvalidationEvent) Error) Error
+   }
+   ```
+2. On startup, `DefaultCacheManager` automatically subscribes `ApplyRemoteInvalidation` to the bus.
+3. Configure which local events are broadcast per cache in YAML:
+   ```yaml
+   rays:
+     cache:
+       instanceId: "pod-web-1"
+       defaults:
+         invalidation:
+           propagateWrites: true
+           propagateDeletes: true
+           propagateClears: true
+           propagateEvictions: false
+           propagateExpirations: false
+   ```
+4. Incoming events with `event.InstanceID == manager.InstanceID()` are ignored to prevent self-echo loops.
+5. Each target `TieredCache` checks `event.KeyPrefix` before applying the invalidation:
+   - `DELETE` evicts the encoded keys from L1 (and cancels queued write-behind writes for delete reasons, preserving L1-only eviction for `EVICTION`/`EXPIRED` reasons) without rebroadcasting.
+   - `CLEAR` clears L1, advances the local load fence, and resets the cached L2 generation so the next read fetches the new generation.
+
+> **Roadmap (Part 2):** A dedicated Rays messaging adapter implementing `InvalidationBus` will be provided once the Rays messaging project is released, enabling zero-code cross-instance L1 invalidation over Kafka, NATS, Redis Pub/Sub, RabbitMQ, or any Rays messaging transport.

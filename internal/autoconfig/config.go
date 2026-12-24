@@ -66,10 +66,18 @@ func (y *cacheConfigYAML) toCacheConfig(base *CacheConfig) (CacheConfig, Error) 
 	return cfg, nil
 }
 
+func normalizePolicyName(raw string) string {
+	norm := strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(raw)), "-", "_")
+	if norm == "2Q" {
+		return "TWO_Q"
+	}
+	return norm
+}
+
 func (y *cacheConfigYAML) applyEnums(cfg *CacheConfig) Error {
 	if y.policy != nil {
 		var v EvictionPolicyType
-		if err := v.From(strings.ToUpper(strings.TrimSpace(*y.policy))); err != nil {
+		if err := v.From(normalizePolicyName(*y.policy)); err != nil {
 			return NewCacheWrappedError(CacheConfigErrorName, err, "field", "policy", "value", *y.policy)
 		}
 		cfg.Policy = v

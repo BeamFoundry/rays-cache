@@ -1,0 +1,194 @@
+# AGENTS.md — BeamFoundry Rays Cache Guide
+
+This guide summarizes the architecture, conventions, APIs, configuration, and quality gates of **BeamFoundry Rays Cache** (`github.com/BeamFoundry/rays-cache`, Go 1.27+, built on `github.com/BeamFoundry/rays`).
+
+---
+
+## 1. General Conventions
+
+- **Dot Imports**: Application and internal code conventionally dot-import Rays and Rays Cache core packages:
+  ```go
+  import (
+      . "github.com/BeamFoundry/rays/pkg/core"
+      . "github.com/BeamFoundry/rays/pkg/lang"
+      . "github.com/BeamFoundry/rays-cache/pkg/core"
+  )
+  ```
+- **Stereotype Retention**: Keep Rays Beams reachable from dead-code elimination using:
+  ```go
+  var _, _ = any(&MyBean{}).(Stereotype)
+  ```
+- **Encapsulation**: Keep injected fields (`@:"Inject"`) and `ConfigurationProperties` fields unexported.
+- **Error Handling**: Return structured Rays `Error` using `NewCacheError` / `NewCacheWrappedError` and the canonical error names (`CacheErrorName`, `CacheConfigErrorName`, `CacheCodecErrorName`, `CacheL2ErrorName`, `CacheClosedErrorName`, `CacheTagErrorName`). Note: never embed `lang.Error` directly in a struct (it shadows `Error() string`); use a type alias (`type baseError = Error`) if wrapping.
+
+---
+
+## 2. Repository & Multi-Module Layout
+
+| Module / Package | Responsibility |
+| :--- | :--- |
+| `github.com/BeamFoundry/rays-cache` (root) | Blank-import entrypoint (`rays_cache.go`) registering `internal/autoconfig` |
+| `internal/autoconfig` | Embedded default `config/cache.yaml`, `rays.cache` `ConfigurationProperties`, `CacheManager` provider, and `PreDestroy` lifecycle hook |
+| `pkg/core` | Generic `Cache[K, V]`, `UntypedCache`, `CacheManager`, `EvictionPolicy[K]`, `L2Store`, `L2StoreEngine`, `Codec`, `Weigher`, `Copier`, `KeyEncoder`, `DefaultKeyEncoder`, `EncodeArgsKey`, `CacheEventListener`, `InvalidationBus`, `CacheConfig`, enums, options |
+| `pkg/eviction` | 17 built-in L1 eviction policies + `RegisterCustomPolicy` / `UnregisterCustomPolicy` / `New[K]` |
+| `pkg/codec` | `JSON`, `GOB`, `MSGPACK`, `CBOR` codecs + optional `GZIP` wrapper + `Resolve(codecType, compression)` |
+| `pkg/cache` | `TieredCache[K, V]`, sharded L1 (`shardedL1`), singleflight, write-behind worker queue, value cloning (`NONE`/`AUTO`/`DEEP_COPY`/`CODEC` + `DeepCopy`), `DefaultCacheManager`, `GetCache[K, V]`, `CacheRef[K, V]`, `CacheRefs`, `BindCacheRefs` |
+| `pkg/repo` | `Cacheable` metadata parser (`ParseRepoMetadata`, `ParseFieldCacheTag`), `RepositoryCache[T, K]`, `WrapQueryFunc`, `CacheTransactionProvider` |
+| `pkg/testing` | Deterministic test doubles: `FakeClock`, `FakeL2Store`, `RecordingInvalidationBus`, `RecordingEventListener` |
+| `pkg/l2/drivers/redis` *(sub-module)* | `go-redis/v9` `L2Store` + `L2StoreEngine` (`Qualifier:"redis"`), `RedisConfigOverride`, `RedisTLSConfigProvider` |
+| `pkg/l2/drivers/valkey` *(sub-module)* | `valkey-go` `L2Store` + `L2StoreEngine` (`Qualifier:"valkey"`), `ValkeyConfigOverride`, `ValkeyTLSConfigProvider` |
+| `pkg/l2/drivers/memcache` *(sub-module)* | `gomemcache` `L2Store` + `L2StoreEngine` (`Qualifier:"memcache"`), `MemcacheConfigOverride` |
+| `pkg/contrib/otel` *(sub-module)* | `OtelCacheEventListener` recording OpenTelemetry counters (`rays.cache.*`) and span events |
+
+> **Sub-module dependency rule**: All 4 sub-modules independently declare `github.com/BeamFoundry/rays-cache <version> // x-release-please-version` in their `go.mod` so standalone `GOWORK=off` builds and `make mod-check` / `make build-check` pass without a workspace file.
+
+---
+
+## 3. Configuration (`rays.cache`)
+
+Default embedded YAML lives in `internal/autoconfig/config/cache.yaml`:
+
+```yaml
+rays:
+  cache:
+    enabled: true
+    instanceId: ""            # auto-generated UUID if empty
+    keyPrefix: "rays:cache"
+    defaults:
+      policy: SIEVE           # 17 built-in policies; hyphens normalized (e.g. S3-FIFO -> S3_FIFO, 2Q -> TWO_Q)
+      customPolicy: ""        # overrides policy when non-empty
+      maxEntries: 10000       # 0 = unlimited entries
+      maxCost: 0              # 0 = unlimited cost (used with Weigher / WithCost)
+      shards: 1               # must be >= 1
+      ttl: 5m                 # 0 = no TTL expiration
+      tti: 0s                 # 0 = no sliding expiration (capped by absolute TTL when both > 0)
+      ttlJitter: 0.0          # [0.0, 1.0], rejects NaN
+      janitorInterval: 1m     # 0 = disable background janitor sweep
+      cloneMode: NONE         # NONE | AUTO | DEEP_COPY | CODEC
+      codec: JSON             # JSON | GOB | MSGPACK | CBOR
+      compression: NONE       # NONE | GZIP
+      writeMode: WRITE_THROUGH # WRITE_THROUGH | WRITE_AROUND | WRITE_BEHIND
+      failMode: FAIL_OPEN     # FAIL_OPEN | FAIL_CLOSED
+      negativeCache:
+        enabled: false
+        ttl: 30s
+      l2:
+        provider: ""          # "<driver>" or "<driver>:<instance>", e.g. "redis:primary"
+        ttl: 15m
+        genRefreshTtl: 2s     # how often local generation counter is refreshed from L2
+      writeBehind:
+        bufferSize: 1024
+        batchSize: 64
+        flushInterval: 100ms
+      invalidation:
+        propagateWrites: true
+        propagateDeletes: true
+        propagateClears: true
+        propagateEvictions: false
+        propagateExpirations: false
+    caches: {}                # per-cache overrides (pointer-backed: explicit 0/false/"" overrides defaults)
+```
+
+- Invalid enum names or invalid config values (such as `shards: 0`) return configuration errors during container initialization; they never silently fall back to defaults.
+- Named cache overrides distinguish absent keys (inherit from `defaults`) from explicitly supplied `0`, `false`, or `""` values.
+
+---
+
+## 4. Core APIs & Semantics
+
+### `CacheManager`, `GetCache`, and `CacheRef`
+- Blank-importing `_ "github.com/BeamFoundry/rays-cache"` registers `CacheManager` (backed by `*cache.DefaultCacheManager`) and a `PreDestroy` shutdown hook (`CacheLifecycleHook`).
+- `cache.GetCache[K, V](mgr, name, opts...)` resolves YAML config, codec, L2 store, listeners, clock, and invalidation bus, creates the cache if absent, or returns the existing cache after checking type compatibility **and** L1-only compatibility (`WithDisableL2` cannot silently reuse an L2-enabled cache).
+- Embed `cache.CacheRefs` on any Rays Beam to auto-bind `cache.CacheRef[K, V]` fields tagged with `@:"Cache{name=users,ttl=5m,tti=1m,l1Only=true}"` (or shorthand `@:"Cache{users}"`).
+
+### `TieredCache[K, V]` Guarantees
+- **Sharded L1**: Each shard enforces its share of `MaxEntries` and `MaxCost` without exceeding aggregate budgets (`sum(shardLimits) <= MaxEntries/MaxCost`), uses overflow-safe cost accounting, and caps TTI sliding expiry at the absolute TTL deadline.
+- **Singleflight (`GetOrLoad`)**: Coalesces concurrent misses per key, double-checks L1 inside the flight, clones caller results independently *after* the flight returns, and fences commits against concurrent `Delete`/`Clear` via per-key & namespace revisions so stale loads cannot repopulate invalidated entries.
+- **L2 Generation-Based `Clear()`**: `Clear` bumps an L2 generation counter (serialized via a context-cancellable gate) and updates local generation monotonically so stale fetches or concurrent clears cannot revert the namespace. `Delete` refreshes generation before deleting from L2.
+- **Write Modes**:
+  - `WRITE_THROUGH`: writes L1 + L2 synchronously.
+  - `WRITE_AROUND`: writes L2 synchronously and evicts L1 (next read backfills from L2).
+  - `WRITE_BEHIND`: writes L1 immediately and batches L2 writes asynchronously via `writeBehindQueue` (with bounded deadline buckets, in-flight barriers coordinated with `Delete`/`Clear`, and post-flush peer invalidation notifications).
+- **Cloning (`CloneMode`)**:
+  - `NONE`: zero-copy (caller must not mutate cached references).
+  - `AUTO`: skips cloning for immutable types (scalars, strings, `time.Time`, structs of immutables); deep-copies mutable references (pointers, slices, maps) with cycle preservation and named-pointer type preservation.
+  - `DEEP_COPY`: always deep-copies (or calls custom `Copier[V]`).
+  - `CODEC`: round-trips through the configured `Codec`.
+- **Key Encoding (`pkg/core/key_encoder.go`)**:
+  - `DefaultKeyEncoder[K]`: includes runtime type identity, normalizes `-0.0` to `+0.0` (matching Go map equality), detects typed-nils before interface dispatch, rejects pointer-bearing keys (unless custom `KeyEncoder` is supplied), detects cycles, and enforces a cumulative expansion budget.
+  - `EncodeArgsKey`: preserves distinct `-0.0` vs `+0.0`, traverses pointer values safely with cycle & budget guards, and deterministically sorts map entries.
+
+---
+
+## 5. Built-in Eviction Policies (`pkg/eviction`)
+
+17 policies wired in `eviction.New[K]`:
+`SIEVE`, `FIFO`, `LIFO`, `RANDOM`, `LRU`, `MRU`, `TLRU`, `CLOCK`, `CLOCK_PRO`, `LFU`, `LFUDA`, `SLRU`, `TWO_Q`, `ARC`, `CAR`, `W_TINYLFU`, `S3_FIFO`.
+
+YAML aliases accepted by `internal/autoconfig`: `CLOCK-PRO`, `2Q`, `W-TINYLFU`, `S3-FIFO` (case-insensitive, `-` normalized to `_`).
+
+Custom policies:
+- `eviction.RegisterCustomPolicy(name, func(capacity int, clock Clock) any { ... })` + `customPolicy: <name>` in YAML.
+- Or programmatically via `WithEvictionPolicy[K, V](policy)`.
+
+---
+
+## 6. L2 Driver & OTel Sub-Modules
+
+- **Redis (`pkg/l2/drivers/redis`)**: `rays.cache.l2.redis.<instance>` (`host`, `port`, `addrs`, `masterName`, `username`, `password`, `clientName`, `db`, `poolSize`, `dialTimeout`, `readTimeout`, `writeTimeout`). Implements `L2StoreEngine` (`Qualifier:"redis"`). Supports `RedisConfigOverride` and `RedisTLSConfigProvider` Beams. Uses per-key pipelined `DEL` for cluster safety and treats PTTL `-2` / `0` as expired misses.
+- **Valkey (`pkg/l2/drivers/valkey`)**: `rays.cache.l2.valkey.<instance>` (`host`, `port`, `addrs`, `username`, `password`, `clientName`, `db`). Implements `L2StoreEngine` (`Qualifier:"valkey"`). Supports `ValkeyConfigOverride` and `ValkeyTLSConfigProvider` Beams. Normalizes positive sub-millisecond TTLs to `1ms` for `PX`.
+- **Memcached (`pkg/l2/drivers/memcache`)**: `rays.cache.l2.memcache.<instance>` (`host`, `port`, `servers`, `timeout`, `maxIdleConns`). Implements `L2StoreEngine` (`Qualifier:"memcache"`). Supports `MemcacheConfigOverride`. Deterministically hashes unsafe or `>250`-byte keys, converts `>30d` TTLs to Unix timestamps, and seeds missing generation records with random 60-bit non-zero seeds via atomic `Add`.
+- **OpenTelemetry (`pkg/contrib/otel`)**: Reads `rays.cache.otel.{withoutMetrics,withoutTraces}`. Records `rays.cache.{hits,misses,sets,evictions,deletes,clears,l2.errors}` counters and attaches span events to recording spans (falling back to short spans for non-recording contexts).
+
+---
+
+## 7. Repository Caching (`pkg/repo`)
+
+Designed to be embedded by `rays-orm` and `rays-data-mongo`:
+- **Opt-in marker**: Embed `Cacheable` with optional tags: `Name`, `QueryRegion`, `L2`, `TTL`, `TTI`, `L1Only`, `TxAware` (default `true`), `CacheNil`, `CloneMode` (default `AUTO`).
+- **Field directives** in `@:"..."` struct tag:
+  - `@:"Cache{ttl=2m,tti=30s,cacheNil=true,l1Only=true,region=...,key=...,bypassTx=true}"`
+  - `@:"CacheSkip"` (or `@:"Cache{skip=true}"`)
+  - `@:"CacheEvict{key=...,region=...,all=true,bypassTx=true}"`
+  - Unclosed braces on known directives are rejected with `CacheTagError`.
+- **`RepositoryCache[T, K]`**:
+  - `FindById`, `ExistsById`, `Save`, `SaveAll`, `Delete`, `DeleteById`, `InvalidateQueries`, `InvalidateAll`.
+  - Captures deep-copied entity snapshots and IDs before deferring callbacks so caller mutations cannot corrupt queued cache writes.
+  - Always attempts `InvalidateQueries` even if entity-cache sync errors.
+- **`WrapQueryFunc`**:
+  - Automatically bypasses caching for functions accepting dynamic query-func parameters or returning `Stream[T]`.
+  - Uses lossless raw storage for L1-only query regions and typed wire encoding for L2-enabled query regions (treating incompatible L2 payloads as misses).
+  - Guarantees single execution of `baseFn` across cancellation fallbacks and propagates original query panics to all joined singleflight callers.
+- **Transactions (`CacheTransactionProvider`)**:
+  - Bypasses cache reads while `txManager.IsActive()`.
+  - Enlists into `TransactionManager`, defers cache updates to `Commit()`, discards on `Rollback()`, and logs deferred cache errors without turning a committed DB transaction into a commit failure.
+  - **Roadmap TODO**: Migrate publication from `Commit()` to `TransactionManager.AfterCommit` once implemented in `github.com/BeamFoundry/rays`.
+
+---
+
+## 8. Cross-Instance Invalidation Seam
+
+- Implement `InvalidationBus` (`Publish` / `Subscribe`) as a Rays Beam to broadcast local writes/deletes/clears (and optionally evictions/expirations) across instances.
+- `DefaultCacheManager.ApplyRemoteInvalidation` ignores self-echoes (`event.InstanceID == m.instanceID`), routes by `CacheName` (or all caches when empty), and each `TieredCache` validates `event.KeyPrefix` before evicting L1 / invalidating L2 generation.
+- **Roadmap Part 2**: A dedicated Rays messaging adapter will wire `InvalidationBus` automatically once the Rays messaging project lands.
+
+---
+
+## 9. Quality Gates & Developer Commands
+
+All changes **must** satisfy:
+- **Exact 100.0% statement coverage** across root and all 4 sub-modules (`scripts/check-coverage.awk`).
+- **0 `golangci-lint` issues** (`.golangci.yml`, including `fieldalignment`, `gocritic`, `revive`, `gosec`, `errcheck`, `exhaustive`, `ginkgolinter`).
+- **Clean `GOWORK=off` module & build checks** across all 5 Go modules.
+
+```bash
+make pre-commit       # go fmt + go fix across all 5 modules
+make check            # vet, fmt-check, fix-check, mod-check (GOWORK=off), lint, test (100% coverage + -race)
+make build-check      # standalone GOWORK=off build across all 5 modules
+make clean            # remove coverage artifacts
+
+# Optional integration tests against local Redis / Valkey / Memcached:
+(cd pkg/l2/drivers/redis && go test -race -tags=integration ./...)
+(cd pkg/l2/drivers/valkey && go test -race -tags=integration ./...)
+(cd pkg/l2/drivers/memcache && go test -race -tags=integration ./...)
+```

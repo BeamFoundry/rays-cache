@@ -123,6 +123,12 @@ var _ = Describe("Cache Autoconfig", func() {
 						"propagateExpirations": false,
 					},
 				},
+				"twoq": map[string]any{
+					"policy": "2Q",
+				},
+				"s3fifo": map[string]any{
+					"policy": "S3-FIFO",
+				},
 			},
 		}, "rays.cache")).NotTo(HaveOccurred())
 
@@ -173,6 +179,9 @@ var _ = Describe("Cache Autoconfig", func() {
 		Expect(sessCfg.Invalidation.PropagateClears).To(BeFalse())
 		Expect(sessCfg.Invalidation.PropagateEvictions).To(BeFalse())
 		Expect(sessCfg.Invalidation.PropagateExpirations).To(BeFalse())
+
+		Expect(mgr.ConfigFor("twoq").Policy).To(Equal(EvictionPolicies.TWO_Q))
+		Expect(mgr.ConfigFor("s3fifo").Policy).To(Equal(EvictionPolicies.S3_FIFO))
 
 		c, err := cache.GetCache[string, string](mgr, "other")
 		Expect(err).NotTo(HaveOccurred())
