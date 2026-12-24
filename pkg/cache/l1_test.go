@@ -959,6 +959,61 @@ var _ = Describe("Cache Internal Edge Cases (100% Statement Coverage)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(optAfterFreshDel.IsEmpty()).To(BeTrue())
 
+		// Concurrent fetchAndInstallGeneration respects fetch-start tickets (older fetch does not overwrite newer)
+		ticketL2 := &hookableL2Store{FakeL2Store: cachetesting.NewFakeL2Store("ticket-l2", clk)}
+		ticketCfg := DefaultCacheConfig()
+		ticketCfg.JanitorInterval = 0
+		ticketCache, err := NewCache[string, string]("ticket-cache", WithConfig[string, string](ticketCfg), WithL2Store[string, string](ticketL2), WithClock[string, string](clk))
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { Expect(ticketCache.Close()).NotTo(HaveOccurred()) }()
+		ticketTC := ticketCache.(*TieredCache[string, string])
+
+		firstFetchStarted := make(chan struct{})
+		firstFetchRelease := make(chan struct{})
+		var fetchNum atomic.Int32
+		ticketL2.onGetGen = func() {
+			if fetchNum.Add(1) == 1 {
+				close(firstFetchStarted)
+				<-firstFetchRelease
+			}
+		}
+		firstOut := make(chan uint64, 1)
+		go func() {
+			g, gErr := ticketTC.fetchAndInstallGeneration(ctx)
+			Expect(gErr).NotTo(HaveOccurred())
+			firstOut <- g
+		}()
+		Eventually(firstFetchStarted, time.Second).Should(BeClosed())
+		_, err = ticketL2.BumpGeneration(ctx, ticketTC.genKey())
+		Expect(err).NotTo(HaveOccurred())
+		gNew, err := ticketTC.fetchAndInstallGeneration(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gNew).To(Equal(uint64(1)))
+		close(firstFetchRelease)
+		var gOldResult uint64
+		Eventually(firstOut, time.Second).Should(Receive(&gOldResult))
+		Expect(gOldResult).To(Equal(uint64(1)))
+		ticketL2.onGetGen = nil
+
+		// Clear respects ctx cancellation while waiting on the clearGate serialization semaphore
+		bumpEntered := make(chan struct{})
+		bumpRelease := make(chan struct{})
+		ticketL2.onBumpGen = func() {
+			close(bumpEntered)
+			<-bumpRelease
+		}
+		clear1Done := make(chan Error, 1)
+		go func() {
+			clear1Done <- ticketCache.Clear(ctx)
+		}()
+		Eventually(bumpEntered, time.Second).Should(BeClosed())
+		cancelClearCtx, cancelClear := context.WithCancel(ctx)
+		cancelClear()
+		Expect(ticketCache.Clear(cancelClearCtx)).To(HaveOccurred())
+		close(bumpRelease)
+		Eventually(clear1Done, time.Second).Should(Receive(BeNil()))
+		ticketL2.onBumpGen = nil
+
 		// Exercise negative SetMany / Set with write-behind and clone error after flights.Do
 		negL2 := cachetesting.NewFakeL2Store("neg-wb", clk)
 		negCfg := DefaultCacheConfig()
@@ -991,6 +1046,7 @@ type hookableL2Store struct {
 	*cachetesting.FakeL2Store
 	onGet     func()
 	onGetGen  func()
+	onBumpGen func()
 	onSetMany func()
 }
 
@@ -1007,6 +1063,13 @@ func (h *hookableL2Store) GetGeneration(ctx context.Context, key string) (uint64
 		h.onGetGen()
 	}
 	return h.FakeL2Store.GetGeneration(ctx, key)
+}
+
+func (h *hookableL2Store) BumpGeneration(ctx context.Context, key string) (uint64, Error) {
+	if h.onBumpGen != nil {
+		h.onBumpGen()
+	}
+	return h.FakeL2Store.BumpGeneration(ctx, key)
 }
 
 func (h *hookableL2Store) SetMany(ctx context.Context, entries map[string][]byte, ttl time.Duration) Error {

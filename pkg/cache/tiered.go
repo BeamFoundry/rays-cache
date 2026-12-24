@@ -59,6 +59,7 @@ type TieredCache[K comparable, V any] struct {
 	logger          Logging
 	janitorStop     chan struct{}
 	janitorDone     chan struct{}
+	clearGate       chan struct{}
 	genFetchedAt    time.Time
 	name            string
 	escapedName     string
@@ -71,7 +72,8 @@ type TieredCache[K comparable, V any] struct {
 	clearFence      atomic.Uint64
 	gen             uint64
 	genEpoch        uint64
-	clearMu         sync.Mutex
+	fetchSeq        uint64
+	installedSeq    uint64
 	genMu           sync.RWMutex
 	closeOnce       sync.Once
 	closed          atomic.Bool
@@ -140,6 +142,7 @@ func NewCache[K comparable, V any](name string, opts ...CacheOption[K, V]) (Cach
 		clock:           clk,
 		invalidationBus: o.InvalidationBus,
 		logger:          o.Logger,
+		clearGate:       make(chan struct{}, 1),
 		name:            name,
 		escapedName:     escapeL2Segment(name),
 		instanceID:      o.InstanceID,
@@ -341,22 +344,28 @@ func (c *TieredCache[K, V]) Clear(ctx context.Context) Error {
 		}
 	}
 	if c.l2 != nil {
-		// Serialize concurrent Clear generation bumps so an older bump response
-		// cannot overwrite a newer generation installed by another Clear.
-		c.clearMu.Lock()
+		// Serialize concurrent Clear generation bumps with context-cancellable gate
+		// so an older bump response cannot overwrite a newer generation.
+		select {
+		case c.clearGate <- struct{}{}:
+		case <-ctx.Done():
+			return NewCacheWrappedError(CacheErrorName, ctx.Err())
+		}
 		gen, err := c.l2.BumpGeneration(ctx, c.genKey())
 		if err != nil {
-			c.clearMu.Unlock()
+			<-c.clearGate
 			if handleErr := c.handleL2Error(ctx, "", err); handleErr != nil {
 				return handleErr
 			}
 		} else {
 			c.genMu.Lock()
 			c.genEpoch++
+			c.fetchSeq++
+			c.installedSeq = c.fetchSeq
 			c.gen = gen
 			c.genFetchedAt = c.clock.Now()
 			c.genMu.Unlock()
-			c.clearMu.Unlock()
+			<-c.clearGate
 			// Fence and clear L1 again after L2 generation bump so readers that
 			// fetched from the previous L2 generation cannot backfill stale data.
 			c.bumpClearFence()
@@ -1104,9 +1113,11 @@ func (c *TieredCache[K, V]) currentGeneration(ctx context.Context) (uint64, Erro
 func (c *TieredCache[K, V]) fetchAndInstallGeneration(ctx context.Context) (uint64, Error) {
 	for {
 		now := c.clock.Now()
-		c.genMu.RLock()
+		c.genMu.Lock()
 		epoch := c.genEpoch
-		c.genMu.RUnlock()
+		c.fetchSeq++
+		ticket := c.fetchSeq
+		c.genMu.Unlock()
 
 		g, err := c.l2.GetGeneration(ctx, c.genKey())
 		if err != nil {
@@ -1115,10 +1126,16 @@ func (c *TieredCache[K, V]) fetchAndInstallGeneration(ctx context.Context) (uint
 
 		c.genMu.Lock()
 		if c.genEpoch == epoch {
-			c.gen = g
-			c.genFetchedAt = now
+			if ticket > c.installedSeq {
+				c.installedSeq = ticket
+				c.gen = g
+				c.genFetchedAt = now
+				c.genMu.Unlock()
+				return g, nil
+			}
+			latest := c.gen
 			c.genMu.Unlock()
-			return g, nil
+			return latest, nil
 		}
 		if !c.genFetchedAt.IsZero() {
 			latest := c.gen

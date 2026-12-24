@@ -127,13 +127,25 @@ func (r *RepositoryCache[T, K]) WrapQueryFunc(
 			return baseFn(args)
 		}
 
-		var loaderStarted atomic.Bool
-		loaderDone := make(chan struct{})
-		var loaderOuts []reflect.Value
+		var (
+			loaderStarted  atomic.Bool
+			loaderDone     = make(chan struct{})
+			loaderOuts     []reflect.Value
+			loaderPanicked bool
+			loaderPanicVal any
+		)
 
 		cached, loadErr := qc.GetOrLoad(ctx, cacheKey, func(_ context.Context) (Optional[any], Error) {
 			loaderStarted.Store(true)
-			defer close(loaderDone)
+			defer func() {
+				if rec := recover(); rec != nil {
+					loaderPanicked = true
+					loaderPanicVal = rec
+					close(loaderDone)
+					panic(rec)
+				}
+				close(loaderDone)
+			}()
 
 			outs := baseFn(args)
 			loaderOuts = outs
@@ -168,6 +180,9 @@ func (r *RepositoryCache[T, K]) WrapQueryFunc(
 			}
 			if loaderStarted.Load() {
 				<-loaderDone
+				if loaderPanicked {
+					panic(loaderPanicVal)
+				}
 				return loaderOuts
 			}
 			r.logCacheError(ctx, "Failed to execute query cache lookup", loadErr)

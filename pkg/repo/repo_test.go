@@ -673,6 +673,23 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			Eventually(midDone, time.Second).Should(Receive(Equal("mid-result")))
 			Expect(midCalls).To(Equal(1))
 
+			// Query panic inside WrapQueryFunc re-panics with the original panic value without rerunning baseFn
+			fPanic := reflect.StructField{
+				Name: "QPanic",
+				Type: reflect.TypeFor[func(string) string](),
+				Tag:  reflect.StructTag(`@:"Cache{l1Only=true}"`),
+			}
+			panicCalls := 0
+			wrappedPanic, err := rc.WrapQueryFunc(&fPanic, func([]reflect.Value) []reflect.Value {
+				panicCalls++
+				panic("query-boom")
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(func() {
+				_ = wrappedPanic([]reflect.Value{reflect.ValueOf("p1")})
+			}).To(PanicWith("query-boom"))
+			Expect(panicCalls).To(Equal(1))
+
 			// Lossless L1-only query caching preserves json:"-" and unexported fields without JSON stripping
 			type secretRecord struct {
 				Public  string `json:"public"`
