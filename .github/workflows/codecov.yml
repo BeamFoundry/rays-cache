@@ -1,0 +1,36 @@
+name: Codecov
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Initialize workspace for multi-module tests
+        run: |
+          if [ ! -f go.work ]; then
+            go work init . ./pkg/l2/drivers/redis ./pkg/l2/drivers/valkey ./pkg/l2/drivers/memcache ./pkg/contrib/otel
+          fi
+
+      - name: Run tests with 100% coverage enforcement
+        run: make test
+
+      - name: Upload results to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          slug: BeamFoundry/rays-cache
+          files: coverprofile.out,pkg/l2/drivers/redis/coverprofile.out,pkg/l2/drivers/valkey/coverprofile.out,pkg/l2/drivers/memcache/coverprofile.out,pkg/contrib/otel/coverprofile.out
