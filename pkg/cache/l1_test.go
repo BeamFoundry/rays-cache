@@ -2,6 +2,9 @@ package cache
 
 import (
 	"context"
+	"math"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -90,6 +93,35 @@ var _ = Describe("Cache Internal Edge Cases (100% Statement Coverage)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(bc.(inner).V).To(Equal(9))
 
+		// Nil interface returns typed zero value without panicking
+		var nilAny any
+		Expect(DeepCopy(nilAny)).To(BeNil())
+
+		// Named pointer type preserved through deep copy
+		type namedPtr *int
+		nv := 123
+		np := namedPtr(&nv)
+		npCopy := DeepCopy(np)
+		Expect(*npCopy).To(Equal(123))
+		*npCopy = 999
+		Expect(nv).To(Equal(123))
+
+		// Empty non-nil slice, cyclic slice, and cyclic map
+		emptySl := []int{}
+		Expect(DeepCopy(emptySl)).NotTo(BeNil())
+
+		cycSl := make([]any, 1)
+		cycSl[0] = cycSl
+		cycSlCopy := DeepCopy(cycSl)
+		Expect(cycSlCopy[0].([]any)).To(HaveLen(1))
+		Expect(&cycSlCopy[0].([]any)[0]).To(BeIdenticalTo(&cycSlCopy[0]))
+		Expect(&cycSlCopy[0]).ToNot(BeIdenticalTo(&cycSl[0]))
+
+		cycMap := make(map[string]any)
+		cycMap["self"] = cycMap
+		cycMapCopy := DeepCopy(cycMap)
+		Expect(cycMapCopy["self"].(map[string]any)["self"]).NotTo(BeNil())
+
 		// CODEC nil codec error
 		_, err = cloneValue(inner{V: 1}, CloneModes.CODEC, nil, nil)
 		Expect(err).To(HaveOccurred())
@@ -114,8 +146,62 @@ var _ = Describe("Cache Internal Edge Cases (100% Statement Coverage)", func() {
 		cfg.JanitorInterval = 0
 		l1, err := newShardedL1[string, string](&cfg, emptyPolicy[string]{}, clk)
 		Expect(err).NotTo(HaveOccurred())
-		l1.set(&l1Entry[string, string]{key: "a", encodedKey: "a", cost: 1}, clk.Now())
-		l1.set(&l1Entry[string, string]{key: "b", encodedKey: "b", cost: 1}, clk.Now())
+		l1.set(&l1Entry[string, string]{key: "a", encodedKey: "a", cost: 1}, clk.Now(), nil)
+		l1.set(&l1Entry[string, string]{key: "b", encodedKey: "b", cost: 1}, clk.Now(), nil)
+
+		// Shard budget clamping (MaxEntries < Shards and MaxCost < Shards) and remainder distribution
+		smallCfg := DefaultCacheConfig()
+		smallCfg.Shards = 8
+		smallCfg.MaxEntries = 5
+		smallCfg.MaxCost = 3
+		smallCfg.JanitorInterval = 0
+		l1Small, err := newShardedL1[string, string](&smallCfg, nil, clk)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(l1Small.shards).To(HaveLen(3))
+		totalEntriesLimit := 0
+		totalCostLimit := int64(0)
+		for _, sh := range l1Small.shards {
+			totalEntriesLimit += sh.maxEntries
+			totalCostLimit += sh.maxCost
+		}
+		Expect(totalEntriesLimit).To(Equal(5))
+		Expect(totalCostLimit).To(Equal(int64(3)))
+
+		remCostCfg := DefaultCacheConfig()
+		remCostCfg.Shards = 2
+		remCostCfg.MaxEntries = 4
+		remCostCfg.MaxCost = 5
+		remCostCfg.JanitorInterval = 0
+		l1RemCost, err := newShardedL1[string, string](&remCostCfg, nil, clk)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(l1RemCost.shards[0].maxCost + l1RemCost.shards[1].maxCost).To(Equal(int64(5)))
+
+		// Cost overflow accounting & clamping
+		var cc costCounter
+		cc.add(math.MaxInt64)
+		cc.add(math.MaxInt64)
+		Expect(cc.exceeds(math.MaxInt64)).To(BeTrue())
+		Expect(cc.clampedInt64()).To(Equal(int64(math.MaxInt64)))
+		cc.sub(math.MaxInt64)
+		Expect(cc.clampedInt64()).To(Equal(int64(math.MaxInt64)))
+
+		// TTI refresh is capped at absolute TTL deadline (while TTL=0 stays unbounded)
+		ttiCapCfg := DefaultCacheConfig()
+		ttiCapCfg.TTL = 10 * time.Second
+		ttiCapCfg.TTI = 6 * time.Second
+		ttiCapCfg.JanitorInterval = 0
+		ttiCapCache, err := NewCache[string, string]("tti-cap", WithConfig[string, string](ttiCapCfg), WithClock[string, string](clk))
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { Expect(ttiCapCache.Close()).NotTo(HaveOccurred()) }()
+		Expect(ttiCapCache.Set(ctx, "k", "v")).NotTo(HaveOccurred())
+		clk.Advance(5 * time.Second) // t=5s, refresh TTI (+6s would be 11s, capped at 10s)
+		optCap, err := ttiCapCache.Get(ctx, "k")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optCap.IsPresent()).To(BeTrue())
+		clk.Advance(5 * time.Second) // t=10s -> must be expired!
+		optCap, err = ttiCapCache.Get(ctx, "k")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optCap.IsEmpty()).To(BeTrue())
 
 		// TLRU eviction of expired item during Set triggers EXPIRED reason & bus propagation
 		bus := cachetesting.NewRecordingInvalidationBus(false)
@@ -161,30 +247,64 @@ var _ = Describe("Cache Internal Edge Cases (100% Statement Coverage)", func() {
 		)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(wbc.Set(ctx, "a", "1")).NotTo(HaveOccurred())
-		time.Sleep(35 * time.Millisecond) // let ticker flush and hit onError
-		Expect(wbc.Stats().L2Errors).To(BeNumerically(">=", 1))
+		Eventually(func() int64 {
+			return wbc.Stats().L2Errors
+		}, time.Second, 5*time.Millisecond).Should(BeNumerically(">=", int64(1)))
 		Expect(wbc.Set(ctx, "b", "2")).NotTo(HaveOccurred())
 		Expect(wbc.Clear(ctx)).NotTo(HaveOccurred()) // exercises CancelAll
 		wbQueue := wbc.(*TieredCache[string, string]).wb
 		Expect(wbc.Close()).NotTo(HaveOccurred())
-		wbQueue.Close()                                // idempotent close
-		wbQueue.Enqueue("after-close", []byte("x"), 0) // enqueue after close is ignored
+		wbQueue.Close()                                               // idempotent close
+		wbQueue.Enqueue("after-close", "after", []byte("x"), 0, true) // enqueue after close is ignored
 
-		// Deterministic write-behind flushCh trigger (BatchSize=1, FlushInterval=1h)
+		// Deterministic write-behind flushCh trigger (BatchSize=1, FlushInterval=1h) + post-flush notify + TTL expiry drop
 		l2Flush := cachetesting.NewFakeL2Store("l2-flush", clk)
-		wbFlush := newWriteBehindQueue(l2Flush, WriteBehindConfig{BufferSize: 4, BatchSize: 1, FlushInterval: time.Hour}, nil)
-		wbFlush.Enqueue("f1", []byte("1"), 0)
+		var flushedKeys []string
+		var flushedMu sync.Mutex
+		wbFlush := newWriteBehindQueue(l2Flush, clk, WriteBehindConfig{BufferSize: 4, BatchSize: 1, FlushInterval: time.Hour}, nil, func(_ context.Context, keys []string) {
+			flushedMu.Lock()
+			flushedKeys = append(flushedKeys, keys...)
+			flushedMu.Unlock()
+		})
+		wbFlush.CancelByEncoded() // empty no-op
+		wbFlush.Enqueue("f1", "ek1", []byte("1"), 5*time.Second, true)
 		Eventually(func() int {
 			_, sets, _ := l2Flush.CallCounts()
 			return sets
 		}, time.Second, time.Millisecond).Should(Equal(1))
+		Eventually(func() []string {
+			flushedMu.Lock()
+			defer flushedMu.Unlock()
+			return append([]string(nil), flushedKeys...)
+		}, time.Second, time.Millisecond).Should(ContainElement("ek1"))
 		wbFlush.Close()
 
+		// Write-behind drops expired pending writes and removes canceled keys from order
+		wbExp := newWriteBehindQueue(l2Flush, clk, WriteBehindConfig{BufferSize: 4, BatchSize: 10, FlushInterval: time.Hour}, nil, nil)
+		wbExp.Enqueue("exp-k", "exp-ek", []byte("old"), 2*time.Second, true)
+		wbExp.Enqueue("cancel-k", "cancel-ek", []byte("c"), 10*time.Second, true)
+		wbExp.Enqueue("keep-k", "keep-ek", []byte("k"), 10*time.Second, true)
+		wbExp.CancelByEncoded("cancel-ek")
+		wbExp.Enqueue("cancel-k", "cancel-ek", []byte("c2"), 10*time.Second, true)
+		clk.Advance(3 * time.Second) // exp-k expires, keep-k & cancel-k have 7s remaining
+		wbExp.Flush(ctx)
+		optExp, err := l2Flush.Get(ctx, "exp-k")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optExp.IsEmpty()).To(BeTrue())
+		optKeep, err := l2Flush.Get(ctx, "keep-k")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optKeep.IsPresent()).To(BeTrue())
+		Expect(optKeep.OrElse(L2Entry{}).TTL).To(Equal(7 * time.Second))
+		optRe, err := l2Flush.Get(ctx, "cancel-k")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optRe.IsPresent()).To(BeTrue())
+		wbExp.Close()
+
 		// Deterministic write-behind buffer saturation eviction (maxBuffer=2, batchSize=10)
-		wbSat := newWriteBehindQueue(l2, WriteBehindConfig{BufferSize: 2, BatchSize: 10, FlushInterval: time.Hour}, nil)
-		wbSat.Enqueue("s1", []byte("1"), 0)
-		wbSat.Enqueue("s2", []byte("2"), 0)
-		wbSat.Enqueue("s3", []byte("3"), 0) // evicts s1
+		wbSat := newWriteBehindQueue(l2, clk, WriteBehindConfig{BufferSize: 2, BatchSize: 10, FlushInterval: time.Hour}, nil, nil)
+		wbSat.Enqueue("s1", "s1", []byte("1"), 0, false)
+		wbSat.Enqueue("s2", "s2", []byte("2"), 0, false)
+		wbSat.Enqueue("s3", "s3", []byte("3"), 0, false) // evicts s1
 		wbSat.Close()
 	})
 
@@ -452,7 +572,333 @@ var _ = Describe("Cache Internal Edge Cases (100% Statement Coverage)", func() {
 		}
 		Expect(BindCacheRefs(&mismatchRefSvc{}, base)).To(HaveOccurred())
 	})
+
+	It("isolates singleflight clones, fences stale loads/backfills/generations, and coordinates write-behind deletes", func() {
+		ctx := context.Background()
+		clk := cachetesting.NewFakeClock(time.Time{})
+
+		// 1. Singleflight waiters each receive independent clones
+		type box struct{ Name string }
+		cloneCfg := DefaultCacheConfig()
+		cloneCfg.JanitorInterval = 0
+		cloneCfg.CloneMode = CloneModes.DEEP_COPY
+		sc, err := NewCache[string, *box]("sf-clone", WithConfig[string, *box](cloneCfg), WithClock[string, *box](clk))
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { Expect(sc.Close()).NotTo(HaveOccurred()) }()
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var wg sync.WaitGroup
+		gotBoxes := make([]*box, 2)
+		for i := range 2 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				opt, lErr := sc.GetOrLoad(ctx, "k", func(_ context.Context) (Optional[*box], Error) {
+					close(started)
+					<-release
+					return OptionalOf(&box{Name: "orig"}), nil
+				})
+				Expect(lErr).NotTo(HaveOccurred())
+				gotBoxes[idx], _ = opt.Get()
+			}(i)
+		}
+		Eventually(started, time.Second).Should(BeClosed())
+		close(release)
+		wg.Wait()
+		gotBoxes[0].Name = "mutated-by-caller-0"
+		Expect(gotBoxes[1].Name).To(Equal("orig"))
+
+		// 2. GetOrLoad L1 re-check inside flights.Do and invalidation fencing on Delete/Clear
+		fenceL2 := cachetesting.NewFakeL2Store("fence-l2", clk)
+		fenceCfg := DefaultCacheConfig()
+		fenceCfg.JanitorInterval = 0
+		fenceCfg.NegativeCache.Enabled = true
+		fenceCfg.TTL = 10 * time.Second
+		fenceCfg.TTI = 8 * time.Second
+		fenceCfg.TTLJitter = 0.5
+		fc, err := NewCache[string, string]("fence", WithConfig[string, string](fenceCfg), WithL2Store[string, string](fenceL2), WithClock[string, string](clk))
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { Expect(fc.Close()).NotTo(HaveOccurred()) }()
+
+		// Stale GetOrLoad invalidated by Delete mid-flight does not repopulate L1 or L2
+		loadStart := make(chan struct{})
+		loadRelease := make(chan struct{})
+		loadDone := make(chan struct{})
+		go func() {
+			defer close(loadDone)
+			_, lErr := fc.GetOrLoad(ctx, "stale", func(_ context.Context) (Optional[string], Error) {
+				close(loadStart)
+				<-loadRelease
+				return OptionalOf("old-val"), nil
+			})
+			Expect(lErr).NotTo(HaveOccurred())
+		}()
+		Eventually(loadStart, time.Second).Should(BeClosed())
+		Expect(fc.Delete(ctx, "stale")).NotTo(HaveOccurred())
+		close(loadRelease)
+		Eventually(loadDone, time.Second).Should(BeClosed())
+		optStale, err := fc.Get(ctx, "stale")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optStale.IsEmpty()).To(BeTrue())
+
+		// Re-check L1 inside GetOrLoad's flights.Do closure when L1 is populated right after fast-path miss
+		var racedCache Cache[string, string]
+		racedListener := &onMissPopulateListener{
+			onMiss: func(evCtx context.Context, key string) {
+				if key == "race-l1" {
+					Expect(racedCache.Set(evCtx, key, "raced-in")).NotTo(HaveOccurred())
+				}
+			},
+		}
+		racedCfg := DefaultCacheConfig()
+		racedCfg.JanitorInterval = 0
+		racedCache, err = NewCache[string, string]("race-l1-recheck", WithConfig[string, string](racedCfg), WithEventListeners[string, string](racedListener))
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { Expect(racedCache.Close()).NotTo(HaveOccurred()) }()
+		loaderCalled := false
+		optRaced, err := racedCache.GetOrLoad(ctx, "race-l1", func(context.Context) (Optional[string], Error) {
+			loaderCalled = true
+			return OptionalOf("from-loader"), nil
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(loaderCalled).To(BeFalse())
+		Expect(optRaced.OrElse("")).To(Equal("raced-in"))
+
+		// backfillL1 deterministically clamps both TTL and TTI to reported L2 deadline
+		tc := fc.(*TieredCache[string, string])
+		Expect(fc.Clear(ctx)).NotTo(HaveOccurred())
+		gen, err := fenceL2.GetGeneration(ctx, tc.genKey())
+		Expect(err).NotTo(HaveOccurred())
+		rawEnv, err := tc.encodeL2Envelope("from-l2", false)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fenceL2.Set(ctx, tc.formatL2Key(gen, "clamped"), rawEnv, 2*time.Second)).NotTo(HaveOccurred())
+		optClamped, err := fc.Get(ctx, "clamped")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optClamped.OrElse("")).To(Equal("from-l2"))
+		clk.Advance(2 * time.Second)
+		optExpired, err := fc.Get(ctx, "clamped")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optExpired.IsEmpty()).To(BeTrue())
+
+		// Deterministic ttlDeadline clamping when maxDeadline < ttl (independent of random jitter sign)
+		tc.putL1(ctx, "clamp-det", "clamp-det", "v", false, EntryOptions{TTL: 10 * time.Second, HasTTL: true, TTI: 10 * time.Second, HasTTI: true}, clk.Now(), clk.Now().Add(time.Second), nil)
+		clk.Advance(time.Second)
+		optClampDet, err := fc.Get(ctx, "clamp-det")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optClampDet.IsEmpty()).To(BeTrue())
+
+		// L2 backfill fenced by concurrent Delete
+		hookL2 := &hookableL2Store{FakeL2Store: cachetesting.NewFakeL2Store("hook-l2", clk)}
+		hookCfg := DefaultCacheConfig()
+		hookCfg.JanitorInterval = 0
+		hookCfg.L2.GenRefreshTTL = time.Second
+		hc, err := NewCache[string, string]("hook-cache", WithConfig[string, string](hookCfg), WithL2Store[string, string](hookL2), WithClock[string, string](clk))
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { Expect(hc.Close()).NotTo(HaveOccurred()) }()
+
+		Expect(hc.Set(ctx, "race-k", "v1")).NotTo(HaveOccurred())
+		// Evict L1 only so next Get hits L2
+		hc.(*TieredCache[string, string]).l1.delete("race-k", "race-k")
+
+		getEntered := make(chan struct{})
+		getProceed := make(chan struct{})
+		hookL2.onGet = func() {
+			close(getEntered)
+			<-getProceed
+		}
+		getDone := make(chan struct{})
+		go func() {
+			defer close(getDone)
+			_, gErr := hc.Get(ctx, "race-k")
+			Expect(gErr).NotTo(HaveOccurred())
+		}()
+		Eventually(getEntered, time.Second).Should(BeClosed())
+		Expect(hc.Delete(ctx, "race-k")).NotTo(HaveOccurred())
+		close(getProceed)
+		Eventually(getDone, time.Second).Should(BeClosed())
+		hookL2.onGet = nil
+		// L1 must NOT have been repopulated by the stale L2 backfill!
+		optAfterDel, err := hc.Get(ctx, "race-k")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optAfterDel.IsEmpty()).To(BeTrue())
+
+		// 3. currentGeneration race with Clear and remote CLEAR does not overwrite newer generation
+		clk.Advance(5 * time.Second) // expire genFetchedAt
+		genEntered := make(chan struct{})
+		genProceed := make(chan struct{})
+		var genCalls atomic.Int32
+		hookL2.onGetGen = func() {
+			if genCalls.Add(1) == 1 {
+				close(genEntered)
+				<-genProceed
+			}
+		}
+		genResult := make(chan uint64, 1)
+		go func() {
+			g, gErr := hc.(*TieredCache[string, string]).currentGeneration(ctx)
+			Expect(gErr).NotTo(HaveOccurred())
+			genResult <- g
+		}()
+		Eventually(genEntered, time.Second).Should(BeClosed())
+		Expect(hc.Clear(ctx)).NotTo(HaveOccurred()) // bumps gen to 1 and sets genFetchedAt
+		close(genProceed)
+		var gOut uint64
+		Eventually(genResult, time.Second).Should(Receive(&gOut))
+		Expect(gOut).To(Equal(uint64(1)))
+
+		// Remote CLEAR invalidates genFetchedAt while GetGeneration is in flight -> retries cleanly
+		clk.Advance(5 * time.Second)
+		genEntered2 := make(chan struct{})
+		genProceed2 := make(chan struct{})
+		genCalls.Store(0)
+		hookL2.onGetGen = func() {
+			if genCalls.Add(1) == 1 {
+				close(genEntered2)
+				<-genProceed2
+			}
+		}
+		genResult2 := make(chan uint64, 1)
+		go func() {
+			g, gErr := hc.(*TieredCache[string, string]).currentGeneration(ctx)
+			Expect(gErr).NotTo(HaveOccurred())
+			genResult2 <- g
+		}()
+		Eventually(genEntered2, time.Second).Should(BeClosed())
+		Expect(hc.ApplyRemoteInvalidation(ctx, &InvalidationEvent{
+			InstanceID: "peer",
+			CacheName:  "hook-cache",
+			Action:     InvalidationActions.CLEAR,
+			Reason:     InvalidationReasons.CLEAR,
+		})).NotTo(HaveOccurred())
+		close(genProceed2)
+		Eventually(genResult2, time.Second).Should(Receive(&gOut))
+		Expect(gOut).To(Equal(uint64(1)))
+		hookL2.onGetGen = nil
+
+		// 4. Write-behind in-flight SetMany barrier prevents Delete / Clear / remote DELETE from losing to drained writes
+		wbHookL2 := &hookableL2Store{FakeL2Store: cachetesting.NewFakeL2Store("wb-hook", clk)}
+		wbCfg := DefaultCacheConfig()
+		wbCfg.JanitorInterval = 0
+		wbCfg.WriteMode = WriteModes.WRITE_BEHIND
+		wbCfg.WriteBehind = WriteBehindConfig{BufferSize: 8, BatchSize: 1, FlushInterval: time.Hour}
+		wbCache, err := NewCache[string, string]("wb-barrier", WithConfig[string, string](wbCfg), WithL2Store[string, string](wbHookL2), WithClock[string, string](clk))
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { Expect(wbCache.Close()).NotTo(HaveOccurred()) }()
+
+		setManyEntered := make(chan struct{})
+		setManyProceed := make(chan struct{})
+		wbHookL2.onSetMany = func() {
+			close(setManyEntered)
+			<-setManyProceed
+		}
+		Expect(wbCache.Set(ctx, "wb-k", "v1")).NotTo(HaveOccurred())
+		Eventually(setManyEntered, time.Second).Should(BeClosed())
+
+		// Delete must wait for in-flight SetMany before executing l2.Delete so wb-k is NOT resurrected!
+		delDone := make(chan Error, 1)
+		go func() {
+			delDone <- wbCache.Delete(ctx, "wb-k")
+		}()
+		Consistently(delDone, 25*time.Millisecond).ShouldNot(Receive())
+		close(setManyProceed)
+		Eventually(delDone, time.Second).Should(Receive(BeNil()))
+
+		// Confirm L2 has NO wb-k after both finish
+		wbHookL2.onSetMany = nil
+		optWB, err := wbCache.Get(ctx, "wb-k")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optWB.IsEmpty()).To(BeTrue())
+
+		// Clear also waits for in-flight SetMany via CancelAll
+		setManyEntered2 := make(chan struct{})
+		setManyProceed2 := make(chan struct{})
+		wbHookL2.onSetMany = func() {
+			close(setManyEntered2)
+			<-setManyProceed2
+		}
+		Expect(wbCache.Set(ctx, "wb-k2", "v2")).NotTo(HaveOccurred())
+		Eventually(setManyEntered2, time.Second).Should(BeClosed())
+		clearDone := make(chan Error, 1)
+		go func() {
+			clearDone <- wbCache.Clear(ctx)
+		}()
+		Consistently(clearDone, 25*time.Millisecond).ShouldNot(Receive())
+		close(setManyProceed2)
+		Eventually(clearDone, time.Second).Should(Receive(BeNil()))
+		wbHookL2.onSetMany = nil
+
+		// Remote DELETE cancels queued write-behind entry without re-deleting L2
+		Expect(wbCache.ApplyRemoteInvalidation(ctx, &InvalidationEvent{
+			InstanceID: "peer",
+			CacheName:  "wb-barrier",
+			Action:     InvalidationActions.DELETE,
+			Reason:     InvalidationReasons.DELETE,
+			Keys:       []string{"wb-k2"},
+		})).NotTo(HaveOccurred())
+		Expect(wbCache.ApplyRemoteInvalidation(ctx, &InvalidationEvent{
+			InstanceID: "peer",
+			CacheName:  "wb-barrier",
+			Action:     InvalidationActions.CLEAR,
+			Reason:     InvalidationReasons.CLEAR,
+		})).NotTo(HaveOccurred())
+
+		// Exercise negative SetMany / Set with write-behind and clone error after flights.Do
+		negL2 := cachetesting.NewFakeL2Store("neg-wb", clk)
+		negCfg := DefaultCacheConfig()
+		negCfg.JanitorInterval = 0
+		negCfg.WriteMode = WriteModes.WRITE_BEHIND
+		negCfg.WriteBehind = WriteBehindConfig{BufferSize: 4, BatchSize: 4, FlushInterval: time.Hour}
+		negCfg.NegativeCache.Enabled = true
+		negCache, err := NewCache[string, string]("neg-wb", WithConfig[string, string](negCfg), WithL2Store[string, string](negL2), WithClock[string, string](clk))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = negCache.GetOrLoad(ctx, "absent", func(context.Context) (Optional[string], Error) {
+			return OptionalEmpty[string](), nil
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(negCache.Close()).NotTo(HaveOccurred())
+	})
 })
+
+type onMissPopulateListener struct {
+	NoopCacheEventListener
+	onMiss func(context.Context, string)
+}
+
+func (l *onMissPopulateListener) OnMiss(ctx context.Context, ev *CacheEvent) {
+	if ev.Tier == CacheTiers.L1 && l.onMiss != nil {
+		l.onMiss(ctx, ev.Key)
+	}
+}
+
+type hookableL2Store struct {
+	*cachetesting.FakeL2Store
+	onGet     func()
+	onGetGen  func()
+	onSetMany func()
+}
+
+func (h *hookableL2Store) Get(ctx context.Context, key string) (Optional[L2Entry], Error) {
+	res, err := h.FakeL2Store.Get(ctx, key)
+	if h.onGet != nil {
+		h.onGet()
+	}
+	return res, err
+}
+
+func (h *hookableL2Store) GetGeneration(ctx context.Context, key string) (uint64, Error) {
+	if h.onGetGen != nil {
+		h.onGetGen()
+	}
+	return h.FakeL2Store.GetGeneration(ctx, key)
+}
+
+func (h *hookableL2Store) SetMany(ctx context.Context, entries map[string][]byte, ttl time.Duration) Error {
+	if h.onSetMany != nil {
+		h.onSetMany()
+	}
+	return h.FakeL2Store.SetMany(ctx, entries, ttl)
+}
 
 type fakeEngine struct {
 	store L2Store

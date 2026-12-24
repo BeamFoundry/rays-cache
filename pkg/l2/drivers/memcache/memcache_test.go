@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,6 +122,19 @@ func (f *fakeMemcacheClient) Close() error {
 	return f.closeErr
 }
 
+type retryGetErrClient struct {
+	*fakeMemcacheClient
+	calls int
+}
+
+func (r *retryGetErrClient) Get(_ string) (*mc.Item, error) {
+	r.calls++
+	if r.calls == 1 {
+		return nil, mc.ErrCacheMiss
+	}
+	return nil, errors.New("retry get boom")
+}
+
 type retryIncErrClient struct {
 	*fakeMemcacheClient
 	calls int
@@ -176,28 +190,65 @@ var _ = Describe("Memcache L2Store Driver", func() {
 		// Delete (present and missing)
 		Expect(store.Delete(ctx, "k1", "missing")).NotTo(HaveOccurred())
 
-		// Generation: absent -> Bump via Add -> Bump via Increment
-		gen, err := store.GetGeneration(ctx, "gen")
+		// Generation: absent initializes a fresh non-zero seed; Bump increments it; eviction produces a brand new seed
+		gen1, err := store.GetGeneration(ctx, "gen")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(gen).To(Equal(uint64(0)))
+		Expect(gen1).To(BeNumerically(">", uint64(0)))
 
-		gen, err = store.BumpGeneration(ctx, "gen")
+		gen2, err := store.BumpGeneration(ctx, "gen")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(gen).To(Equal(uint64(1)))
+		Expect(gen2).To(Equal(gen1 + 1))
 
-		gen, err = store.BumpGeneration(ctx, "gen")
+		genRead, err := store.GetGeneration(ctx, "gen")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(gen).To(Equal(uint64(2)))
+		Expect(genRead).To(Equal(gen2))
 
-		gen, err = store.GetGeneration(ctx, "gen")
+		// Simulated LRU eviction of generation key -> fresh non-reused seed (never 0 or previous gen)
+		delete(fake.items, encodeMemcacheKey("gen"))
+		genEvicted, err := store.GetGeneration(ctx, "gen")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(gen).To(Equal(uint64(2)))
+		Expect(genEvicted).To(BeNumerically(">", gen2))
+
+		// BumpGeneration on absent key initializes a fresh seed via Add
+		genFreshBump, err := store.BumpGeneration(ctx, "freshbump")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(genFreshBump).To(BeNumerically(">", uint64(0)))
+
+		// GetGeneration concurrent Add race (ErrNotStored -> retry Get)
+		fake.raceNotStore = true
+		genRacedGet, err := store.GetGeneration(ctx, "raceget")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(genRacedGet).To(Equal(uint64(1)))
+
+		// GetGeneration retry Get error after Add returns ErrNotStored
+		fakeGetRace := &fakeMemcacheClient{items: map[string]*mc.Item{}, raceNotStore: true}
+		storeGetRace := &Store{name: "memcache:getrace", client: &retryGetErrClient{fakeMemcacheClient: fakeGetRace}}
+		_, err = storeGetRace.GetGeneration(ctx, "rget")
+		Expect(err).To(HaveOccurred())
+
+		// GetGeneration Add non-ErrNotStored error
+		fake.addErr = errors.New("add boom")
+		_, err = store.GetGeneration(ctx, "getaddfail")
+		Expect(err).To(HaveOccurred())
+		fake.addErr = nil
 
 		// BumpGeneration concurrent Add race (ErrNotStored -> retry Increment)
 		fake.raceNotStore = true
-		gen, err = store.BumpGeneration(ctx, "racegen")
+		gen, err := store.BumpGeneration(ctx, "racegen")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(gen).To(Equal(uint64(2)))
+
+		// Key sanitization: whitespace, control chars, >250 bytes, empty, and hash prefix all work consistently
+		for _, specialKey := range []string{"key with spaces", "ctrl\nkey", strings.Repeat("k", 300), "", memcacheHashPrefix + "pre"} {
+			Expect(store.Set(ctx, specialKey, []byte("ok"), time.Minute)).NotTo(HaveOccurred())
+			got, gErr := store.Get(ctx, specialKey)
+			Expect(gErr).NotTo(HaveOccurred())
+			Expect(got.IsPresent()).To(BeTrue())
+			mGot, mErr := store.GetMany(ctx, []string{specialKey})
+			Expect(mErr).NotTo(HaveOccurred())
+			Expect(mGot).To(HaveKey(specialKey))
+			Expect(store.Delete(ctx, specialKey)).NotTo(HaveOccurred())
+		}
 
 		// BumpGeneration Add non-ErrNotStored error
 		fake.addErr = errors.New("add boom")
@@ -269,10 +320,18 @@ var _ = Describe("Memcache L2Store Driver", func() {
 		fake.closeErr = nil
 		Expect(store.Close()).NotTo(HaveOccurred())
 
-		// Expiration helper boundary
-		Expect(ttlToMemcacheExpiration(0)).To(Equal(int32(0)))
-		Expect(ttlToMemcacheExpiration(1500 * time.Millisecond)).To(Equal(int32(2)))
-		Expect(ttlToMemcacheExpiration(time.Duration(math.MaxInt64))).To(Equal(int32(math.MaxInt32)))
+		// Expiration helper boundary: <=30d relative, >30d absolute Unix timestamp, and MaxInt32 cap
+		fixedNow := time.Unix(1_700_000_000, 0)
+		Expect(ttlToMemcacheExpiration(0, fixedNow)).To(Equal(int32(0)))
+		Expect(ttlToMemcacheExpiration(1500*time.Millisecond, fixedNow)).To(Equal(int32(2)))
+		Expect(ttlToMemcacheExpiration(30*24*time.Hour, fixedNow)).To(Equal(int32(maxRelativeExpirationSec)))
+		Expect(ttlToMemcacheExpiration(31*24*time.Hour, fixedNow)).To(Equal(int32(fixedNow.Unix() + 31*24*3600)))
+		Expect(ttlToMemcacheExpiration(time.Duration(math.MaxInt64), fixedNow)).To(Equal(int32(math.MaxInt32)))
+
+		// Explicit nowFunc branch coverage
+		storeWithClock := &Store{name: "memcache:clk", client: fake, nowFunc: func() time.Time { return fixedNow }}
+		Expect(storeWithClock.Set(ctx, "longttl", []byte("v"), 31*24*time.Hour)).NotTo(HaveOccurred())
+		Expect(fake.items["longttl"].Expiration).To(Equal(int32(fixedNow.Unix() + 31*24*3600)))
 
 		// Constructors
 		s1 := NewStore("", time.Second, 5)

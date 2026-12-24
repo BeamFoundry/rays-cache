@@ -288,6 +288,23 @@ func (m *DefaultCacheManager) Close() Error {
 	return firstErr
 }
 
+type l2Aware interface {
+	hasL2() bool
+}
+
+func checkExistingCompatibility[K comparable, V any](existing UntypedCache, name string, opts *CacheOptions[K, V]) (Cache[K, V], Error) {
+	typed, valid := existing.(Cache[K, V])
+	if !valid {
+		return nil, NewCacheError(CacheConfigErrorName, "registered cache has incompatible key/value types", "cache", name)
+	}
+	if opts.DisableL2 {
+		if aware, ok := existing.(l2Aware); ok && aware.hasL2() {
+			return nil, NewCacheError(CacheConfigErrorName, "registered cache has L2 enabled but caller requested L1-only mode", "cache", name)
+		}
+	}
+	return typed, nil
+}
+
 // GetCache retrieves an existing typed [Cache] named name from manager, or creates and registers
 // a new one configured from manager.ConfigFor(name) and any programmatic opts.
 func GetCache[K comparable, V any](
@@ -301,19 +318,16 @@ func GetCache[K comparable, V any](
 	if name == "" {
 		return nil, NewCacheError(CacheConfigErrorName, "cache name cannot be empty")
 	}
-	if existing, ok := manager.Lookup(name).Get(); ok {
-		typed, valid := existing.(Cache[K, V])
-		if !valid {
-			return nil, NewCacheError(CacheConfigErrorName, "registered cache has incompatible key/value types", "cache", name)
-		}
-		return typed, nil
-	}
 
 	var o CacheOptions[K, V]
 	for _, fn := range opts {
 		if fn != nil {
 			fn(&o)
 		}
+	}
+
+	if existing, ok := manager.Lookup(name).Get(); ok {
+		return checkExistingCompatibility[K, V](existing, name, &o)
 	}
 
 	cfg := manager.ConfigFor(name)
@@ -360,10 +374,7 @@ func GetCache[K comparable, V any](
 		//nolint:errcheck // Closing duplicate local instance after concurrent registration race
 		_ = created.Close()
 		if existing, ok := manager.Lookup(name).Get(); ok {
-			if typed, valid := existing.(Cache[K, V]); valid {
-				return typed, nil
-			}
-			return nil, NewCacheError(CacheConfigErrorName, "registered cache has incompatible key/value types", "cache", name)
+			return checkExistingCompatibility[K, V](existing, name, &o)
 		}
 		return nil, regErr
 	}
@@ -473,12 +484,19 @@ type cacheRefSpec struct {
 
 func parseCacheRefTag(raw string) (cacheRefSpec, Error) {
 	var spec cacheRefSpec
-	for _, comp := range reCacheRefTag.FindAllStringSubmatch(raw, -1) {
-		if !strings.EqualFold(comp[1], "Cache") {
+	for _, idx := range reCacheRefTag.FindAllStringSubmatchIndex(raw, -1) {
+		name := raw[idx[2]:idx[3]]
+		if !strings.EqualFold(name, "Cache") {
 			continue
 		}
+		if idx[4] == -1 && idx[1] < len(raw) && raw[idx[1]] == '{' {
+			return cacheRefSpec{}, NewCacheError(CacheTagErrorName, "unclosed brace in CacheRef tag", "tag", raw)
+		}
 		spec.matched = true
-		body := strings.TrimSpace(comp[2])
+		body := ""
+		if idx[4] != -1 {
+			body = strings.TrimSpace(raw[idx[4]:idx[5]])
+		}
 		if body == "" {
 			continue
 		}

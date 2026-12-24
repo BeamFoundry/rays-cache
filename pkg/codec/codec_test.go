@@ -72,6 +72,12 @@ var _ = Describe("Codecs and Compression", func() {
 			Expect(c.Unmarshal([]byte("not-valid-data-\xff\xfe"), &dest)).To(HaveOccurred())
 		}
 
+		// Typed nil pointer rejected by GobCodec without panicking
+		var nilPtr *samplePayload
+		_, err = (codec.GobCodec{}).Marshal(nilPtr)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(CacheCodecErrorName))
+
 		// Valid gzip header with truncated/corrupt body hits io.ReadAll error
 		gz := codec.NewGzipCodec(codec.JSONCodec{})
 		validCompressed, err := gz.Marshal(samplePayload{Name: "truncate"})

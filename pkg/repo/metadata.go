@@ -205,9 +205,26 @@ func ParseFieldCacheTag(field *reflect.StructField) (FieldCacheMetadata, Error) 
 		return meta, nil
 	}
 
-	for _, comp := range reDirective.FindAllStringSubmatch(raw, -1) {
-		name := comp[1]
-		body := strings.TrimSpace(comp[2])
+	for _, idx := range reDirective.FindAllStringSubmatchIndex(raw, -1) {
+		name := raw[idx[2]:idx[3]]
+		known := strings.EqualFold(name, directiveCacheSkip) ||
+			strings.EqualFold(name, directiveCacheEvict) ||
+			strings.EqualFold(name, directiveCache)
+		if !known {
+			continue
+		}
+		if idx[4] == -1 && idx[1] < len(raw) && raw[idx[1]] == '{' {
+			return FieldCacheMetadata{}, NewCacheError(
+				CacheTagErrorName,
+				"unclosed brace in cache tag directive",
+				"directive", name,
+				"tag", raw,
+			)
+		}
+		body := ""
+		if idx[4] != -1 {
+			body = strings.TrimSpace(raw[idx[4]:idx[5]])
+		}
 		switch {
 		case strings.EqualFold(name, directiveCacheSkip):
 			meta.Mode = FieldCacheSkip

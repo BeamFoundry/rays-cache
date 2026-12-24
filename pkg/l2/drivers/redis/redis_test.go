@@ -29,6 +29,7 @@ type inMemoryRedisHook struct {
 	gens      map[string]int64
 	pipeErr   error
 	getErr    error
+	keyGetErr map[string]error
 	setErr    error
 	delErr    error
 	incrErr   error
@@ -40,6 +41,7 @@ func newInMemoryRedisHook() *inMemoryRedisHook {
 		data:      make(map[string][]byte),
 		ttls:      make(map[string]time.Duration),
 		gens:      make(map[string]int64),
+		keyGetErr: make(map[string]error),
 		rawGenStr: make(map[string]string),
 	}
 }
@@ -74,6 +76,10 @@ func (h *inMemoryRedisHook) execCmd(cmd goredis.Cmder) error {
 	switch c := cmd.(type) {
 	case *goredis.StringCmd:
 		key := c.Args()[1].(string)
+		if err, ok := h.keyGetErr[key]; ok {
+			c.SetErr(err)
+			return err
+		}
 		if h.getErr != nil {
 			c.SetErr(h.getErr)
 			return h.getErr
@@ -212,12 +218,14 @@ var _ = Describe("Redis L2Store Driver", func() {
 		Expect(many).To(HaveLen(2))
 		Expect(many["k2"].HasTTL).To(BeTrue())
 
-		// Delete
+		// Delete (single key and multi-key cluster-safe pipelined DEL)
 		Expect(store.Delete(ctx)).NotTo(HaveOccurred())
 		Expect(store.Delete(ctx, "k1")).NotTo(HaveOccurred())
 		opt, err = store.Get(ctx, "k1")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(opt.IsEmpty()).To(BeTrue())
+		Expect(store.Delete(ctx, "k2", "k3")).NotTo(HaveOccurred())
+		Expect(store.Set(ctx, "k2", []byte("v2"), 0)).NotTo(HaveOccurred())
 
 		// Generation
 		gen, err := store.GetGeneration(ctx, "gen")
@@ -261,8 +269,15 @@ var _ = Describe("Redis L2Store Driver", func() {
 		Expect(store.Set(ctx, "k2", []byte("x"), 0)).To(HaveOccurred())
 		hook.setErr = nil
 
+		// GetMany where earlier key is Nil and later key returns a real Redis error (e.g. WRONGTYPE)
+		hook.keyGetErr["wrongtype"] = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+		_, err = store.GetMany(ctx, []string{"missing", "wrongtype"})
+		Expect(err).To(HaveOccurred())
+		delete(hook.keyGetErr, "wrongtype")
+
 		hook.delErr = boom
 		Expect(store.Delete(ctx, "k2")).To(HaveOccurred())
+		Expect(store.Delete(ctx, "k2", "k3")).To(HaveOccurred())
 		hook.delErr = nil
 
 		hook.incrErr = boom

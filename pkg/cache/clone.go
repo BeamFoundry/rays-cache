@@ -10,8 +10,9 @@ import (
 )
 
 type visitKey struct {
-	typ reflect.Type
-	ptr uintptr
+	typ    reflect.Type
+	ptr    uintptr
+	length int
 }
 
 var timeType = reflect.TypeFor[time.Time]()
@@ -49,10 +50,21 @@ func cloneValue[V any](val V, mode CloneMode, copier Copier[V], codec Codec) (V,
 	}
 }
 
+// DeepCopy produces an isolated deep copy of val, preserving pointer/slice/map cycles
+// and named pointer types while safely returning the typed zero value for nil interfaces.
+func DeepCopy[V any](val V) V {
+	return deepCopyValue(val)
+}
+
 func deepCopyValue[V any](val V) V {
 	rv := reflect.ValueOf(&val).Elem()
 	visited := make(map[visitKey]reflect.Value)
-	return deepCopyReflect(rv, visited).Interface().(V)
+	out := deepCopyReflect(rv, visited)
+	if out.Kind() == reflect.Interface && out.IsNil() {
+		var zero V
+		return zero
+	}
+	return out.Interface().(V)
 }
 
 func deepCopyReflect(src reflect.Value, visited map[visitKey]reflect.Value) reflect.Value {
@@ -69,7 +81,7 @@ func deepCopyReflect(src reflect.Value, visited map[visitKey]reflect.Value) refl
 		if existing, ok := visited[vk]; ok {
 			return existing
 		}
-		dst := reflect.New(src.Type().Elem())
+		dst := reflect.New(src.Type().Elem()).Convert(src.Type())
 		visited[vk] = dst
 		dst.Elem().Set(deepCopyReflect(src.Elem(), visited))
 		return dst
@@ -86,7 +98,15 @@ func deepCopyReflect(src reflect.Value, visited map[visitKey]reflect.Value) refl
 		if src.IsNil() {
 			return reflect.Zero(src.Type())
 		}
+		if src.Len() == 0 {
+			return reflect.MakeSlice(src.Type(), 0, 0)
+		}
+		vk := visitKey{ptr: src.Pointer(), typ: src.Type(), length: src.Len()}
+		if existing, ok := visited[vk]; ok {
+			return existing
+		}
 		dst := reflect.MakeSlice(src.Type(), src.Len(), src.Len())
+		visited[vk] = dst
 		for i := range src.Len() {
 			dst.Index(i).Set(deepCopyReflect(src.Index(i), visited))
 		}
@@ -103,7 +123,12 @@ func deepCopyReflect(src reflect.Value, visited map[visitKey]reflect.Value) refl
 		if src.IsNil() {
 			return reflect.Zero(src.Type())
 		}
+		vk := visitKey{ptr: src.Pointer(), typ: src.Type()}
+		if existing, ok := visited[vk]; ok {
+			return existing
+		}
 		dst := reflect.MakeMapWithSize(src.Type(), src.Len())
+		visited[vk] = dst
 		iter := src.MapRange()
 		for iter.Next() {
 			k := deepCopyReflect(iter.Key(), visited)

@@ -190,7 +190,7 @@ func (l *OtelCacheEventListener) recordSpanEvent(ctx context.Context, name strin
 		return
 	}
 	span := oteltrace.SpanFromContext(ctx)
-	if span.SpanContext().IsValid() {
+	if span.IsRecording() {
 		span.AddEvent(name, oteltrace.WithAttributes(attrs...))
 		if err != nil {
 			span.RecordError(err)

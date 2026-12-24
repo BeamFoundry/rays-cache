@@ -180,6 +180,14 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 					Cacheable
 					f func() `@:"CacheEvict{unknown=1}"`
 				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"Cache{ttl=5m"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"CacheEvict{all=true"`
+				}](),
 			}
 			for _, rt := range badRepos {
 				_, err = repo.ParseRepoMetadata(rt, "")
@@ -447,7 +455,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				Cacheable `L2:"redis:primary" CacheNil:"true"`
 				FEvict    func(string) Error       `@:"CacheEvict"`
 				FEvictTok func(string) Error       `@:"CacheEvict{,all=true}"`
-				FCacheTok func(string) *userEntity `@:"Cache{,key=customK,ttl=1m}"`
+				FCacheTok func(string) *userEntity `@:"Inject Cache{,key=customK,ttl=1m}"`
 			}
 			mL2, err := repo.ParseRepoMetadata(reflect.TypeFor[l2Repo](), "fallbackName")
 			Expect(err).NotTo(HaveOccurred())
@@ -604,12 +612,68 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			outs := wrappedOptEmpty([]reflect.Value{reflect.ValueOf("none")})
 			Expect(outs[0].Interface().(Optional[*userEntity]).IsEmpty()).To(BeTrue())
 
-			// Poison query cache with wrong type to exercise buildReturnValues mismatch fallback
+			// Poison query cache with wrong type -> treated as cache miss and falls back to baseFn!
 			qCache, err := cache.GetCache[string, any](mgr, "edge.queries")
 			Expect(err).NotTo(HaveOccurred())
 			kPoison, err := EncodeArgsKey("QOptEmpty", "poison")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(qCache.Set(ctx, kPoison, "wrong-type")).NotTo(HaveOccurred())
+			outs = wrappedOptEmpty([]reflect.Value{reflect.ValueOf("poison")})
+			Expect(outs[0].Interface().(Optional[*userEntity]).IsEmpty()).To(BeTrue())
+
+			// Poison with bad wire payloads and nil to cover decodeQueryResult miss branches
+			for _, badVal := range []any{nil, "\x00rq:o:{bad", "\x00rq:v:{bad"} {
+				Expect(qCache.Set(ctx, kPoison, badVal)).NotTo(HaveOccurred())
+				outs = wrappedOptEmpty([]reflect.Value{reflect.ValueOf("poison")})
+				Expect(outs[0].Interface().(Optional[*userEntity]).IsEmpty()).To(BeTrue())
+			}
+			// Optional wire prefix on non-Optional return type treated as miss
+			fCountMiss, _ := rtEdge.FieldByName("QCount")
+			countMissCalls := 0
+			wrappedCountMiss, err := rc.WrapQueryFunc(&fCountMiss, func([]reflect.Value) []reflect.Value {
+				countMissCalls++
+				return []reflect.Value{reflect.ValueOf(int64(99))}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			qcCount, err := cache.GetCache[string, any](mgr, "edge.count")
+			Expect(err).NotTo(HaveOccurred())
+			kCountMiss, err := EncodeArgsKey("QCount", "opt-mismatch")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(qcCount.Set(ctx, kCountMiss, "\x00rq:o:123")).NotTo(HaveOccurred())
+			Expect(wrappedCountMiss([]reflect.Value{reflect.ValueOf("opt-mismatch")})[0].Int()).To(Equal(int64(99)))
+			Expect(countMissCalls).To(Equal(1))
+
+			// Direct assignable raw value in cache (not wire-encoded) still hits cleanly
+			Expect(qcCount.Set(ctx, kCountMiss, int64(77))).NotTo(HaveOccurred())
+			Expect(wrappedCountMiss([]reflect.Value{reflect.ValueOf("opt-mismatch")})[0].Int()).To(Equal(int64(77)))
+			Expect(countMissCalls).To(Equal(1))
+
+			// Non-JSON-marshalable query result logs encoding error and returns baseFn result without failing
+			fUnmarsh := reflect.StructField{
+				Name: "QUnmarsh",
+				Type: reflect.TypeFor[func(string) struct{ Fn func() }](),
+				Tag:  reflect.StructTag(`@:"Cache"`),
+			}
+			wrappedUnmarsh, err := rc.WrapQueryFunc(&fUnmarsh, func([]reflect.Value) []reflect.Value {
+				return []reflect.Value{reflect.ValueOf(struct{ Fn func() }{Fn: func() {}})}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_ = wrappedUnmarsh([]reflect.Value{reflect.ValueOf("u1")})
+
+			// Non-JSON-marshalable Optional query result
+			fUnmarshOpt := reflect.StructField{
+				Name: "QUnmarshOpt",
+				Type: reflect.TypeFor[func(string) Optional[func()]](),
+				Tag:  reflect.StructTag(`@:"Cache"`),
+			}
+			wrappedUnmarshOpt, err := rc.WrapQueryFunc(&fUnmarshOpt, func([]reflect.Value) []reflect.Value {
+				return []reflect.Value{reflect.ValueOf(OptionalOf(func() {}))}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_ = wrappedUnmarshOpt([]reflect.Value{reflect.ValueOf("u2")})
+
+			// Optional wire payload decoding to nil inner value fails SetAnyValue -> treated as miss
+			Expect(qCache.Set(ctx, kPoison, "\x00rq:o:null")).NotTo(HaveOccurred())
 			outs = wrappedOptEmpty([]reflect.Value{reflect.ValueOf("poison")})
 			Expect(outs[0].Interface().(Optional[*userEntity]).IsEmpty()).To(BeTrue())
 
@@ -642,11 +706,17 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(wrappedCount([]reflect.Value{reflect.ValueOf("a")})[0].Int()).To(Equal(int64(42)))
 
-			// Close only the query cache so InvalidateAll hits query-clear error while entityCache succeeds
+			// Close only the query cache so entityCache succeeds while InvalidateQueries fails across all mutation paths
 			qcToClose, err := cache.GetCache[string, any](mgr, "edge.count")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(qcToClose.Close()).NotTo(HaveOccurred())
 			Expect(rc.InvalidateAll(ctx)).To(HaveOccurred())
+			_, err = rc.Save(&userEntity{ID: 80, Name: "QFail"}, func(u *userEntity) (*userEntity, Error) { return u, nil })
+			Expect(err).NotTo(HaveOccurred())
+			_, err = rc.SaveAll([]*userEntity{{ID: 81}}, func(l []*userEntity) ([]*userEntity, Error) { return l, nil })
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rc.Delete(&userEntity{ID: 80}, func(*userEntity) Error { return nil })).NotTo(HaveOccurred())
+			Expect(rc.DeleteById(81, func(uint) Error { return nil })).NotTo(HaveOccurred())
 
 			// Close manager to exercise all cache-error logging & fallback paths!
 			Expect(mgr.Close()).NotTo(HaveOccurred())
@@ -705,15 +775,201 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			Expect(p.DeferOrRun(ctx, true, func(context.Context) Error { return nil })).To(HaveOccurred())
 			txMgr.End()
 
-			// Commit returns first deferred op error
+			// Commit reports deferred op error via handler and Error() without failing DB transaction commit
+			var reportedErr Error
 			p2 := repo.NewCacheTransactionProvider(txMgr)
+			p2.SetErrorHandler(func(_ context.Context, e Error) {
+				reportedErr = e
+			})
 			Expect(txMgr.Start()).NotTo(HaveOccurred())
 			Expect(p2.DeferOrRun(ctx, true, func(context.Context) Error { return boom })).NotTo(HaveOccurred())
-			Expect(p2.Commit()).To(HaveOccurred())
+			Expect(p2.Commit()).NotTo(HaveOccurred())
+			Expect(p2.Error()).To(Equal(boom))
+			Expect(reportedErr).To(Equal(boom))
 			txMgr.End()
+		})
+
+		It("round-trips typed L2 queries, isolates l1Only fields, captures tx snapshots, and invalidates queries on entity failure", func() {
+			clk := cachetesting.NewFakeClock(time.Time{})
+			l2 := cachetesting.NewFakeL2Store("l2", clk)
+			eng := &fakeL2EngineForRepo{store: l2}
+
+			defCfg := DefaultCacheConfig()
+			defCfg.JanitorInterval = 0
+			defCfg.L2.Provider = "fake:primary"
+			defCfg.FailMode = FailModes.FAIL_CLOSED
+
+			mgr1 := cache.NewCacheManager(
+				&cache.ManagerConfig{Defaults: defCfg, InstanceID: "n1"},
+				map[string]L2StoreEngine{"fake": eng},
+				nil,
+				OptionalEmpty[InvalidationBus](),
+				clk,
+				raystesting.GetContainer().Logger(),
+			)
+			defer func() { Expect(mgr1.Close()).NotTo(HaveOccurred()) }()
+			mgr2 := cache.NewCacheManager(
+				&cache.ManagerConfig{Defaults: defCfg, InstanceID: "n2"},
+				map[string]L2StoreEngine{"fake": eng},
+				nil,
+				OptionalEmpty[InvalidationBus](),
+				clk,
+				raystesting.GetContainer().Logger(),
+			)
+			defer func() { Expect(mgr2.Close()).NotTo(HaveOccurred()) }()
+
+			type l2QueryRepo struct {
+				Cacheable `Name:"l2users" QueryRegion:"l2users.q" L2:"fake:primary" TxAware:"true" CacheNil:"true"`
+				ListUsers func(string) ([]userEntity, Error) `@:"Cache"`
+				FindOpt   func(string) Optional[*userEntity] `@:"Cache"`
+				LocalOnly func(string) *userEntity           `@:"Cache{l1Only=true}"`
+			}
+			txMgr := (tx.DefaultTransactionManager{}).New()
+			extractor := func(u *userEntity) (uint, bool) {
+				if u == nil || u.ID == 0 {
+					return 0, false
+				}
+				return u.ID, true
+			}
+
+			rc1, err := repo.NewRepositoryCache[userEntity, uint](reflect.TypeFor[*l2QueryRepo](), mgr1, txMgr, extractor)
+			Expect(err).NotTo(HaveOccurred())
+			rc2, err := repo.NewRepositoryCache[userEntity, uint](reflect.TypeFor[*l2QueryRepo](), mgr2, txMgr, extractor)
+			Expect(err).NotTo(HaveOccurred())
+
+			rt := reflect.TypeFor[l2QueryRepo]()
+			fList, _ := rt.FieldByName("ListUsers")
+			fOpt, _ := rt.FieldByName("FindOpt")
+			fLocal, _ := rt.FieldByName("LocalOnly")
+
+			// Populate L2 via node 1
+			wList1, err := rc1.WrapQueryFunc(&fList, func([]reflect.Value) []reflect.Value {
+				return []reflect.Value{
+					reflect.ValueOf([]userEntity{{ID: 1, Name: "Alice", Status: "ACTIVE"}}),
+					reflect.Zero(reflect.TypeFor[Error]()),
+				}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_ = wList1([]reflect.Value{reflect.ValueOf("ACTIVE")})
+
+			wOpt1, err := rc1.WrapQueryFunc(&fOpt, func([]reflect.Value) []reflect.Value {
+				return []reflect.Value{reflect.ValueOf(OptionalOf(&userEntity{ID: 7, Name: "Seven"}))}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_ = wOpt1([]reflect.Value{reflect.ValueOf("seven")})
+
+			// Node 2 (cold L1) reads typed slice and Optional[*userEntity] from L2 without invoking baseFn!
+			node2ListCalls := 0
+			wList2, err := rc2.WrapQueryFunc(&fList, func([]reflect.Value) []reflect.Value {
+				node2ListCalls++
+				return []reflect.Value{reflect.Zero(reflect.TypeFor[[]userEntity]()), reflect.Zero(reflect.TypeFor[Error]())}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			resList := wList2([]reflect.Value{reflect.ValueOf("ACTIVE")})
+			Expect(node2ListCalls).To(Equal(0))
+			Expect(resList[0].Interface().([]userEntity)).To(Equal([]userEntity{{ID: 1, Name: "Alice", Status: "ACTIVE"}}))
+
+			node2OptCalls := 0
+			wOpt2, err := rc2.WrapQueryFunc(&fOpt, func([]reflect.Value) []reflect.Value {
+				node2OptCalls++
+				return []reflect.Value{reflect.ValueOf(OptionalEmpty[*userEntity]())}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			resOpt := wOpt2([]reflect.Value{reflect.ValueOf("seven")})
+			Expect(node2OptCalls).To(Equal(0))
+			gotOpt := resOpt[0].Interface().(Optional[*userEntity])
+			Expect(gotOpt.IsPresent()).To(BeTrue())
+			Expect(gotOpt.OrElse(nil).Name).To(Equal("Seven"))
+
+			// l1Only=true field on L2-backed repo uses dedicated L1-only region and never reads L2 on L1 miss
+			wLocal1, err := rc1.WrapQueryFunc(&fLocal, func([]reflect.Value) []reflect.Value {
+				return []reflect.Value{reflect.ValueOf(&userEntity{ID: 9, Name: "Local"})}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_ = wLocal1([]reflect.Value{reflect.ValueOf("loc")})
+			beforeGets, _, _ := l2.CallCounts()
+			wLocal2, err := rc2.WrapQueryFunc(&fLocal, func([]reflect.Value) []reflect.Value {
+				return []reflect.Value{reflect.ValueOf(&userEntity{ID: 9, Name: "Local2"})}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(wLocal2([]reflect.Value{reflect.ValueOf("loc")})[0].Interface().(*userEntity).Name).To(Equal("Local2"))
+			afterGets, _, _ := l2.CallCounts()
+			Expect(afterGets).To(Equal(beforeGets))
+
+			// Deferred Save/SaveAll/Delete capture snapshots & IDs before caller mutates entity before Commit
+			mutUser := &userEntity{ID: 50, Name: "Original"}
+			Expect(txMgr.Transactional(func() Error {
+				_, sErr := rc1.Save(mutUser, func(u *userEntity) (*userEntity, Error) { return u, nil })
+				Expect(sErr).NotTo(HaveOccurred())
+				mutUser.ID = 999
+				mutUser.Name = "MutatedAfterSave"
+				return nil
+			})).NotTo(HaveOccurred())
+			Expect(rc1.FindById(50, func() Optional[*userEntity] { return OptionalEmpty[*userEntity]() }).OrElse(nil).Name).To(Equal("Original"))
+
+			mutBatch := []*userEntity{{ID: 51, Name: "BatchOrig"}}
+			Expect(txMgr.Transactional(func() Error {
+				_, sErr := rc1.SaveAll(mutBatch, func(list []*userEntity) ([]*userEntity, Error) { return list, nil })
+				Expect(sErr).NotTo(HaveOccurred())
+				mutBatch[0].Name = "BatchMutated"
+				mutBatch[0] = nil
+				return nil
+			})).NotTo(HaveOccurred())
+			Expect(rc1.FindById(51, func() Optional[*userEntity] { return OptionalEmpty[*userEntity]() }).OrElse(nil).Name).To(Equal("BatchOrig"))
+
+			delUser := &userEntity{ID: 51, Name: "BatchOrig"}
+			Expect(txMgr.Transactional(func() Error {
+				dErr := rc1.Delete(delUser, func(*userEntity) Error { return nil })
+				Expect(dErr).NotTo(HaveOccurred())
+				delUser.ID = 777
+				return nil
+			})).NotTo(HaveOccurred())
+			Expect(rc1.FindById(51, func() Optional[*userEntity] { return OptionalEmpty[*userEntity]() }).IsEmpty()).To(BeTrue())
+
+			// Entity L2 failure (FAIL_CLOSED) still invalidates healthy L1-only query region!
+			localCalls := 0
+			wLocalCheck, err := rc1.WrapQueryFunc(&fLocal, func([]reflect.Value) []reflect.Value {
+				localCalls++
+				return []reflect.Value{reflect.ValueOf(&userEntity{ID: 9, Name: "Fresh"})}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			l2.SetSetError(NewCacheError(CacheL2ErrorName, "l2 set down"))
+			l2.SetDeleteError(NewCacheError(CacheL2ErrorName, "l2 del down"))
+
+			_ = wLocalCheck([]reflect.Value{reflect.ValueOf("inv-test")})
+			Expect(localCalls).To(Equal(1))
+			_, err = rc1.Save(&userEntity{ID: 60, Name: "X"}, func(u *userEntity) (*userEntity, Error) { return u, nil })
+			Expect(err).NotTo(HaveOccurred())
+			_ = wLocalCheck([]reflect.Value{reflect.ValueOf("inv-test")})
+			Expect(localCalls).To(Equal(2))
+
+			_, err = rc1.SaveAll([]*userEntity{{ID: 61, Name: "Y"}}, func(l []*userEntity) ([]*userEntity, Error) { return l, nil })
+			Expect(err).NotTo(HaveOccurred())
+			_ = wLocalCheck([]reflect.Value{reflect.ValueOf("inv-test")})
+			Expect(localCalls).To(Equal(3))
+
+			Expect(rc1.Delete(&userEntity{ID: 60}, func(*userEntity) Error { return nil })).NotTo(HaveOccurred())
+			_ = wLocalCheck([]reflect.Value{reflect.ValueOf("inv-test")})
+			Expect(localCalls).To(Equal(4))
+
+			Expect(rc1.DeleteById(61, func(uint) Error { return nil })).NotTo(HaveOccurred())
+			_ = wLocalCheck([]reflect.Value{reflect.ValueOf("inv-test")})
+			Expect(localCalls).To(Equal(5))
+
+			// Deferred cache failure during tx commit logs via error handler without failing txMgr.Transactional
+			Expect(txMgr.Transactional(func() Error {
+				_, sErr := rc1.Save(&userEntity{ID: 62, Name: "TxL2Fail"}, func(u *userEntity) (*userEntity, Error) { return u, nil })
+				return sErr
+			})).NotTo(HaveOccurred())
 		})
 	})
 })
+
+type fakeL2EngineForRepo struct {
+	store L2Store
+}
+
+func (e *fakeL2EngineForRepo) Store(_ string) (L2Store, Error) { return e.store, nil }
 
 type errEnlistTxManager struct {
 	TransactionManager

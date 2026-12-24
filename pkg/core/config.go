@@ -1,6 +1,7 @@
 package core
 
 import (
+	"math"
 	"time"
 
 	. "github.com/BeamFoundry/rays/pkg/core"
@@ -163,7 +164,7 @@ func (c *CacheConfig) Validate() Error {
 	if c.TTI < 0 {
 		return NewCacheError(CacheConfigErrorName, "tti must be >= 0", "tti", c.TTI)
 	}
-	if c.TTLJitter < 0 || c.TTLJitter > 1 {
+	if math.IsNaN(c.TTLJitter) || c.TTLJitter < 0 || c.TTLJitter > 1 {
 		return NewCacheError(CacheConfigErrorName, "ttlJitter must be within [0, 1]", "ttlJitter", c.TTLJitter)
 	}
 	if c.JanitorInterval < 0 {

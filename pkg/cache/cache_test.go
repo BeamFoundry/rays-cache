@@ -295,20 +295,24 @@ var _ = Describe("Tiered Cache, L1, Singleflight, WriteBehind, Clone, and Manage
 				Expect(r).To(Equal("value"))
 			}
 
-			// First caller cancellation on a fresh key
+			// First caller cancellation on a fresh key (synchronized without fixed sleeps)
 			cancelFirst, cancelFn := context.WithCancel(ctx)
+			loaderReady := make(chan struct{})
 			release2 := make(chan struct{})
+			cancelReturned := make(chan Error, 1)
 			go func() {
-				time.Sleep(10 * time.Millisecond)
-				cancelFn()
-				time.Sleep(10 * time.Millisecond)
-				close(release2)
+				_, cErr := c.GetOrLoad(cancelFirst, "cancel-first", func(_ context.Context) (Optional[string], Error) {
+					close(loaderReady)
+					<-release2
+					return OptionalOf("late"), nil
+				})
+				cancelReturned <- cErr
 			}()
-			_, err = c.GetOrLoad(cancelFirst, "cancel-first", func(_ context.Context) (Optional[string], Error) {
-				<-release2
-				return OptionalOf("late"), nil
-			})
+			Eventually(loaderReady, time.Second).Should(BeClosed())
+			cancelFn()
+			Eventually(cancelReturned, time.Second).Should(Receive(&err))
 			Expect(err).To(HaveOccurred())
+			close(release2)
 
 			// Loader panic recovery (string panic and Rays Error panic)
 			_, err = c.GetOrLoad(ctx, "panic-str", func(_ context.Context) (Optional[string], Error) {
@@ -763,6 +767,16 @@ var _ = Describe("Tiered Cache, L1, Singleflight, WriteBehind, Clone, and Manage
 				C cache.CacheRef[string, string] `@:"Cache{bogus=1}"`
 			}
 			Expect(cache.BindCacheRefs(&badOptService{}, mgr)).To(HaveOccurred())
+
+			type unclosedBraceService struct {
+				C cache.CacheRef[string, string] `@:"Cache{ttl=5m"`
+			}
+			Expect(cache.BindCacheRefs(&unclosedBraceService{}, mgr)).To(HaveOccurred())
+
+			// Incompatible L1-only request against existing L2-backed cache is rejected
+			_, err = cache.GetCache[string, string](mgr, "users", WithDisableL2[string, string]())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal(CacheConfigErrorName))
 
 			// Names, Stats, ClearAll, ApplyRemoteInvalidation
 			Expect(mgr.Names()).To(ContainElements("users", "custom", "Implicit"))

@@ -8,6 +8,7 @@
       "include-component-in-tag": false,
       "versioning": "default",
       "prerelease": false,
+      "draft": true,
       "extra-files": [
         { "type": "generic", "path": "pkg/l2/drivers/redis/go.mod" },
         { "type": "generic", "path": "pkg/l2/drivers/valkey/go.mod" },

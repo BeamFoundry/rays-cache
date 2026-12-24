@@ -2,6 +2,7 @@ package repo
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"strings"
 
@@ -9,7 +10,20 @@ import (
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
 
-var errorInterfaceType = reflect.TypeFor[error]()
+const (
+	queryWireNil      = "\x00rq:n"
+	queryWireValPfx   = "\x00rq:v:"
+	queryWireOptPfx   = "\x00rq:o:"
+	methodValueType   = "ValueType"
+	methodSetAnyValue = "SetAnyValue"
+	methodGet         = "Get"
+	methodIsEmpty     = "IsEmpty"
+)
+
+var (
+	errorInterfaceType = reflect.TypeFor[error]()
+	reflectTypeType    = reflect.TypeFor[reflect.Type]()
+)
 
 // WrapQueryFunc decorates a reflection-generated repository query function (such as those created
 // by rays-orm or rays-data-mongo in PostConstruct) according to its `@:"Cache{...}"` / `@:"CacheSkip"` /
@@ -89,7 +103,9 @@ func (r *RepositoryCache[T, K]) WrapQueryFunc(
 		ctx := r.currentContext()
 		if cached, getErr := qc.Get(ctx, cacheKey); getErr == nil {
 			if val, present := cached.Get(); present {
-				return buildReturnValues(ft, primaryOutType, val, hasErrOut)
+				if outs, matched := buildReturnValues(ft, primaryOutType, val, hasErrOut); matched {
+					return outs
+				}
 			}
 		}
 
@@ -101,21 +117,24 @@ func (r *RepositoryCache[T, K]) WrapQueryFunc(
 		primaryVal := outs[0]
 		if isEmptyResult(primaryVal) {
 			if cacheNil {
-				if setErr := qc.Set(ctx, cacheKey, nilSentinel{}, entryOpts...); setErr != nil {
+				if setErr := qc.Set(ctx, cacheKey, queryWireNil, entryOpts...); setErr != nil {
 					r.logCacheError(ctx, "Failed to cache negative query result", setErr)
 				}
 			}
 			return outs
 		}
 
-		if setErr := qc.Set(ctx, cacheKey, primaryVal.Interface(), entryOpts...); setErr != nil {
+		encodedVal, encErr := encodeQueryResult(primaryOutType, primaryVal)
+		if encErr != nil {
+			r.logCacheError(ctx, "Failed to encode query result for caching", encErr)
+			return outs
+		}
+		if setErr := qc.Set(ctx, cacheKey, encodedVal, entryOpts...); setErr != nil {
 			r.logCacheError(ctx, "Failed to cache query result", setErr)
 		}
 		return outs
 	}, nil
 }
-
-type nilSentinel struct{}
 
 func (r *RepositoryCache[T, K]) wrapEvictFunc(
 	field *reflect.StructField,
@@ -233,7 +252,7 @@ func isEmptyResult(rv reflect.Value) bool {
 		return rv.IsNil()
 	case reflect.Struct:
 		// Handle rays lang.Optional[T] cleanly via its IsEmpty() method.
-		if m := rv.MethodByName("IsEmpty"); m.IsValid() && m.Type().NumIn() == 0 && m.Type().NumOut() == 1 && m.Type().Out(0).Kind() == reflect.Bool {
+		if m := rv.MethodByName(methodIsEmpty); m.IsValid() && m.Type().NumIn() == 0 && m.Type().NumOut() == 1 && m.Type().Out(0).Kind() == reflect.Bool {
 			return m.Call(nil)[0].Bool()
 		}
 	default:
@@ -242,21 +261,81 @@ func isEmptyResult(rv reflect.Value) bool {
 	return false
 }
 
-//nolint:revive // flag-parameter: hasErrOut selects 1-return vs 2-return reflection tuple shape
-func buildReturnValues(ft, primaryType reflect.Type, val any, hasErrOut bool) []reflect.Value {
-	outs := make([]reflect.Value, ft.NumOut())
-	if _, isNil := val.(nilSentinel); isNil || val == nil {
-		outs[0] = reflect.Zero(primaryType)
-	} else {
-		rv := reflect.ValueOf(val)
-		if rv.Type().AssignableTo(primaryType) {
-			outs[0] = rv
-		} else {
-			outs[0] = reflect.Zero(primaryType)
+func optionalElemType(t reflect.Type) (reflect.Type, bool) {
+	if t.Kind() != reflect.Struct {
+		return nil, false
+	}
+	vtMethod, hasVT := t.MethodByName(methodValueType)
+	_, hasSet := reflect.PointerTo(t).MethodByName(methodSetAnyValue)
+	if !hasVT || !hasSet || vtMethod.Type.NumIn() != 1 || vtMethod.Type.NumOut() != 1 || vtMethod.Type.Out(0) != reflectTypeType {
+		return nil, false
+	}
+	elemType, ok := reflect.Zero(t).MethodByName(methodValueType).Call(nil)[0].Interface().(reflect.Type)
+	return elemType, ok
+}
+
+func encodeQueryResult(primaryType reflect.Type, primaryVal reflect.Value) (string, Error) {
+	if _, isOpt := optionalElemType(primaryType); isOpt {
+		inner := primaryVal.MethodByName(methodGet).Call(nil)[0].Interface()
+		raw, err := json.Marshal(inner)
+		if err != nil {
+			return "", NewCacheWrappedError(CacheCodecErrorName, err)
+		}
+		return queryWireOptPfx + string(raw), nil
+	}
+	raw, err := json.Marshal(primaryVal.Interface())
+	if err != nil {
+		return "", NewCacheWrappedError(CacheCodecErrorName, err)
+	}
+	return queryWireValPfx + string(raw), nil
+}
+
+func decodeQueryResult(primaryType reflect.Type, val any) (reflect.Value, bool) {
+	if s, ok := val.(string); ok {
+		if s == queryWireNil {
+			return reflect.Zero(primaryType), true
+		}
+		if payload, isOpt := strings.CutPrefix(s, queryWireOptPfx); isOpt {
+			elemType, ok := optionalElemType(primaryType)
+			if !ok {
+				return reflect.Value{}, false
+			}
+			dst := reflect.New(elemType)
+			if err := json.Unmarshal([]byte(payload), dst.Interface()); err != nil {
+				return reflect.Value{}, false
+			}
+			optPtr := reflect.New(primaryType)
+			res := optPtr.MethodByName(methodSetAnyValue).Call([]reflect.Value{dst.Elem()})
+			if !res[0].IsNil() {
+				return reflect.Value{}, false
+			}
+			return optPtr.Elem(), true
+		}
+		if payload, isVal := strings.CutPrefix(s, queryWireValPfx); isVal {
+			dst := reflect.New(primaryType)
+			if err := json.Unmarshal([]byte(payload), dst.Interface()); err != nil {
+				return reflect.Value{}, false
+			}
+			return dst.Elem(), true
 		}
 	}
+	rv := reflect.ValueOf(val)
+	if rv.Type().AssignableTo(primaryType) {
+		return rv, true
+	}
+	return reflect.Value{}, false
+}
+
+//nolint:revive // flag-parameter: hasErrOut selects 1-return vs 2-return reflection tuple shape
+func buildReturnValues(ft, primaryType reflect.Type, val any, hasErrOut bool) ([]reflect.Value, bool) {
+	decoded, ok := decodeQueryResult(primaryType, val)
+	if !ok {
+		return nil, false
+	}
+	outs := make([]reflect.Value, ft.NumOut())
+	outs[0] = decoded
 	if hasErrOut {
 		outs[len(outs)-1] = reflect.Zero(ft.Out(len(outs) - 1))
 	}
-	return outs
+	return outs, true
 }

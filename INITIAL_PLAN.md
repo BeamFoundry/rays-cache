@@ -222,4 +222,6 @@ rays:
    - `pkg/repo` tests covering `@:"Cache{...}"` tag parsing, validation failures, entity CRUD caching, derived query wrapping, dynamic query-func & `Stream[T]` bypass, write-triggered region invalidation, and `TransactionManager` commit/rollback deferred invalidation.
    - Driver unit tests (mock/fake clients) + OTel metrics/spans unit tests using OTel SDK `ManualReader` and `tracetest.NewInMemoryExporter()`.
 3. **Integration Tests (`//go:build integration`)**: Testcontainers-backed tests for Redis, Valkey, and Memcached drivers.
-4. **Deferred to Follow-up PRs**: Remaining 10 eviction policies, full Hugo `docs/` / `README.md` / `AGENTS.md`, and Part 2 messaging adapter.
+4. **Deferred to Follow-up PRs**:
+   - Remaining 10 eviction policies, full Hugo `docs/` / `README.md` / `AGENTS.md`, and Part 2 messaging adapter.
+   - **TODO (`rays` core)**: Implement `TransactionManager.AfterCommit` in `github.com/BeamFoundry/rays`, then update `CacheTransactionProvider` (`pkg/repo/tx.go`) to publish deferred cache mutations strictly after all backing providers commit.

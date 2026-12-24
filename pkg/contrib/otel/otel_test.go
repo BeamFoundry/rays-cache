@@ -94,6 +94,18 @@ var _ = Describe("OpenTelemetry CacheEventListener", func() {
 		listener.OnL2Error(parentCtx, errEv)
 		parentSpan.End()
 
+		// With remote non-recording SpanContext (IsValid=true, IsRecording=false) -> starts child span
+		remoteSC := oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
+			TraceID:    oteltrace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+			SpanID:     oteltrace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+			TraceFlags: oteltrace.FlagsSampled,
+			Remote:     true,
+		})
+		remoteCtx := oteltrace.ContextWithRemoteSpanContext(ctx, remoteSC)
+		beforeCount := len(exporter.GetSpans())
+		listener.OnHit(remoteCtx, ev)
+		Expect(exporter.GetSpans()).To(HaveLen(beforeCount + 1))
+
 		var rm metricdata.ResourceMetrics
 		Expect(reader.Collect(ctx, &rm)).NotTo(HaveOccurred())
 		Expect(rm.ScopeMetrics).NotTo(BeEmpty())

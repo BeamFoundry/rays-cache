@@ -44,8 +44,12 @@ func (a *CacheAutoConfiguration) CacheManager(
 	if c, ok := a.clock.Get(); ok {
 		clk = c
 	}
+	mgrCfg, err := a.props.ToManagerConfig()
+	if err != nil {
+		return nil, err
+	}
 	mgr := cache.NewCacheManager(
-		a.props.ToManagerConfig(),
+		mgrCfg,
 		a.l2Engines,
 		a.listeners,
 		a.bus,

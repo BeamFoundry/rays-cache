@@ -19,6 +19,7 @@ const (
 	l2EnvelopeNegative byte = 0x00
 	defaultKeyPrefix        = "rays:cache"
 	genSuffix               = ":__gen"
+	fenceStripes            = 256
 )
 
 type atomicStats struct {
@@ -36,11 +37,16 @@ type atomicStats struct {
 	expirations atomic.Int64
 }
 
+type fenceToken struct {
+	clearSeq uint64
+	keySeq   uint64
+}
+
 // TieredCache is the concrete [Cache] implementation supporting L1 eviction, optional L2 storage,
 // singleflight load coalescing, negative caching, value cloning, event listeners, and remote invalidation.
 type TieredCache[K comparable, V any] struct {
 	l1              *shardedL1[K, V]
-	flights         *flightGroup[K, V]
+	flights         *flightGroup[string, V]
 	wb              *writeBehindQueue
 	l2              L2Store
 	codec           Codec
@@ -59,7 +65,10 @@ type TieredCache[K comparable, V any] struct {
 	listeners       []CacheEventListener
 	cfg             CacheConfig
 	stats           atomicStats
+	keyFence        [fenceStripes]atomic.Uint64
+	clearFence      atomic.Uint64
 	gen             uint64
+	genEpoch        uint64
 	genMu           sync.RWMutex
 	closeOnce       sync.Once
 	closed          atomic.Bool
@@ -119,7 +128,7 @@ func NewCache[K comparable, V any](name string, opts ...CacheOption[K, V]) (Cach
 
 	c := &TieredCache[K, V]{
 		l1:              l1,
-		flights:         newFlightGroup[K, V](),
+		flights:         newFlightGroup[string, V](),
 		l2:              l2Store,
 		codec:           resolvedCodec,
 		weigher:         o.Weigher,
@@ -136,9 +145,17 @@ func NewCache[K comparable, V any](name string, opts ...CacheOption[K, V]) (Cach
 	}
 
 	if c.l2 != nil && cfg.WriteMode == WriteModes.WRITE_BEHIND {
-		c.wb = newWriteBehindQueue(c.l2, cfg.WriteBehind, func(ctx context.Context, key string, err Error) {
-			c.recordL2Error(ctx, key, err)
-		})
+		c.wb = newWriteBehindQueue(
+			c.l2,
+			clk,
+			cfg.WriteBehind,
+			func(ctx context.Context, key string, err Error) {
+				c.recordL2Error(ctx, key, err)
+			},
+			func(ctx context.Context, flushedKeys []string) {
+				c.publishInvalidation(ctx, InvalidationActions.DELETE, InvalidationReasons.WRITE, flushedKeys)
+			},
+		)
 	}
 
 	if cfg.JanitorInterval > 0 {
@@ -151,6 +168,35 @@ func NewCache[K comparable, V any](name string, opts ...CacheOption[K, V]) (Cach
 }
 
 func (c *TieredCache[K, V]) Name() string { return c.name }
+
+func (c *TieredCache[K, V]) hasL2() bool { return c.l2 != nil }
+
+func (c *TieredCache[K, V]) fenceStripe(encodedKey string) *atomic.Uint64 {
+	return &c.keyFence[hashEncodedKey(encodedKey)&(fenceStripes-1)]
+}
+
+func (c *TieredCache[K, V]) captureFence(encodedKey string) fenceToken {
+	return fenceToken{
+		clearSeq: c.clearFence.Load(),
+		keySeq:   c.fenceStripe(encodedKey).Load(),
+	}
+}
+
+func (c *TieredCache[K, V]) fenceValid(encodedKey string, tok fenceToken) bool {
+	return c.clearFence.Load() == tok.clearSeq && c.fenceStripe(encodedKey).Load() == tok.keySeq
+}
+
+func (c *TieredCache[K, V]) bumpKeyFence(encodedKeys ...string) {
+	for _, ek := range encodedKeys {
+		c.fenceStripe(ek).Add(1)
+		c.flights.Forget(ek)
+	}
+}
+
+func (c *TieredCache[K, V]) bumpClearFence() {
+	c.clearFence.Add(1)
+	c.flights.ForgetAll()
+}
 
 func (c *TieredCache[K, V]) Get(ctx context.Context, key K) (Optional[V], Error) {
 	if c.closed.Load() {
@@ -195,8 +241,13 @@ func (c *TieredCache[K, V]) GetOrLoad(
 	}
 
 	entryOpts := ApplyEntryOptions(opts...)
-	res, loadErr, _ := c.flights.Do(ctx, key, func(loadCtx context.Context) (Optional[V], Error) {
-		if val, found, l2Err := c.getL2Only(loadCtx, key, encodedKey); l2Err != nil {
+	res, loadErr, _ := c.flights.Do(ctx, encodedKey, func(loadCtx context.Context) (Optional[V], Error) {
+		if val, found := c.getL1Raw(loadCtx, key, encodedKey); found {
+			return val, nil
+		}
+
+		fence := c.captureFence(encodedKey)
+		if val, found, l2Err := c.getL2Raw(loadCtx, key, encodedKey, fence); l2Err != nil {
 			return OptionalEmpty[V](), l2Err
 		} else if found {
 			return val, nil
@@ -209,24 +260,30 @@ func (c *TieredCache[K, V]) GetOrLoad(
 			return OptionalEmpty[V](), lErr
 		}
 		if loaded.IsEmpty() {
-			if c.cfg.NegativeCache.Enabled {
-				if negErr := c.storeNegative(loadCtx, key, encodedKey, entryOpts); negErr != nil {
+			if c.cfg.NegativeCache.Enabled && c.fenceValid(encodedKey, fence) {
+				if negErr := c.storeNegative(loadCtx, key, encodedKey, entryOpts, fence); negErr != nil {
 					return OptionalEmpty[V](), negErr
 				}
 			}
 			return OptionalEmpty[V](), nil
 		}
 		v, _ := loaded.Get()
-		if setErr := c.setInternal(loadCtx, key, encodedKey, v, entryOpts); setErr != nil {
-			return OptionalEmpty[V](), setErr
+		if c.fenceValid(encodedKey, fence) {
+			if setErr := c.setInternalFenced(loadCtx, key, encodedKey, v, entryOpts, &fence); setErr != nil {
+				return OptionalEmpty[V](), setErr
+			}
 		}
-		cloned, cloneErr := cloneValue(v, c.cfg.CloneMode, c.copier, c.codec)
-		if cloneErr != nil {
-			return OptionalEmpty[V](), cloneErr
-		}
-		return OptionalOf(cloned), nil
+		return OptionalOf(v), nil
 	})
-	return res, loadErr
+	if loadErr != nil || res.IsEmpty() {
+		return res, loadErr
+	}
+	v, _ := res.Get()
+	cloned, cloneErr := cloneValue(v, c.cfg.CloneMode, c.copier, c.codec)
+	if cloneErr != nil {
+		return OptionalEmpty[V](), cloneErr
+	}
+	return OptionalOf(cloned), nil
 }
 
 func (c *TieredCache[K, V]) Set(ctx context.Context, key K, value V, opts ...EntryOption) Error {
@@ -237,7 +294,7 @@ func (c *TieredCache[K, V]) Set(ctx context.Context, key K, value V, opts ...Ent
 	if err != nil {
 		return err
 	}
-	return c.setInternal(ctx, key, encodedKey, value, ApplyEntryOptions(opts...))
+	return c.setInternalFenced(ctx, key, encodedKey, value, ApplyEntryOptions(opts...), nil)
 }
 
 func (c *TieredCache[K, V]) Delete(ctx context.Context, key K) Error {
@@ -248,6 +305,7 @@ func (c *TieredCache[K, V]) Delete(ctx context.Context, key K) Error {
 	if err != nil {
 		return err
 	}
+	c.bumpKeyFence(encodedKey)
 	c.l1.delete(key, encodedKey)
 	return c.finishDelete(ctx, []string{encodedKey})
 }
@@ -259,6 +317,7 @@ func (c *TieredCache[K, V]) DeleteEncoded(ctx context.Context, encodedKeys ...st
 	if len(encodedKeys) == 0 {
 		return nil
 	}
+	c.bumpKeyFence(encodedKeys...)
 	for _, ek := range encodedKeys {
 		c.l1.deleteByEncoded(ek)
 	}
@@ -269,6 +328,7 @@ func (c *TieredCache[K, V]) Clear(ctx context.Context) Error {
 	if c.closed.Load() {
 		return NewCacheError(CacheClosedErrorName, "cache is closed", "cache", c.name)
 	}
+	c.bumpClearFence()
 	c.l1.clear()
 	if c.wb != nil {
 		c.wb.CancelAll()
@@ -281,6 +341,7 @@ func (c *TieredCache[K, V]) Clear(ctx context.Context) Error {
 			}
 		} else {
 			c.genMu.Lock()
+			c.genEpoch++
 			c.gen = gen
 			c.genFetchedAt = c.clock.Now()
 			c.genMu.Unlock()
@@ -307,6 +368,7 @@ func (c *TieredCache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, Err
 	var fullKeys []string
 	encodedToKey := make(map[string]K, len(keys))
 	fullToEncoded := make(map[string]string, len(keys))
+	fences := make(map[string]fenceToken, len(keys))
 
 	for _, k := range keys {
 		ek, err := c.keyEncoder.EncodeKey(k)
@@ -333,6 +395,7 @@ func (c *TieredCache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, Err
 		}
 		c.stats.l1Misses.Add(1)
 		c.emitMiss(ctx, ek, CacheTiers.L1)
+		fences[ek] = c.captureFence(ek)
 		missedKeys = append(missedKeys, k)
 		missedEncoded = append(missedEncoded, ek)
 		encodedToKey[ek] = k
@@ -384,7 +447,8 @@ func (c *TieredCache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, Err
 			}
 			continue
 		}
-		c.backfillL1(ctx, k, ek, val, negative, l2Entry, now)
+		fence := fences[ek]
+		c.backfillL1(ctx, k, ek, val, negative, l2Entry, now, &fence)
 		if !negative {
 			cloned, cloneErr := cloneValue(val, c.cfg.CloneMode, c.copier, c.codec)
 			if cloneErr != nil {
@@ -406,6 +470,12 @@ func (c *TieredCache[K, V]) SetMany(ctx context.Context, entries map[K]V, opts .
 	}
 	entryOpts := ApplyEntryOptions(opts...)
 	now := c.clock.Now()
+	type l2Item struct {
+		fullKey    string
+		encodedKey string
+		raw        []byte
+	}
+	l2Items := make([]l2Item, 0, len(entries))
 	l2Payload := make(map[string][]byte, len(entries))
 	encodedKeys := make([]string, 0, len(entries))
 
@@ -433,7 +503,7 @@ func (c *TieredCache[K, V]) SetMany(ctx context.Context, entries map[K]V, opts .
 			return cloneErr
 		}
 		if !entryOpts.SkipL1 && c.cfg.WriteMode != WriteModes.WRITE_AROUND {
-			c.putL1(ctx, k, ek, storedVal, false, entryOpts, now)
+			c.putL1(ctx, k, ek, storedVal, false, entryOpts, now, time.Time{}, nil)
 		} else if c.cfg.WriteMode == WriteModes.WRITE_AROUND {
 			c.l1.delete(k, ek)
 		}
@@ -442,7 +512,9 @@ func (c *TieredCache[K, V]) SetMany(ctx context.Context, entries map[K]V, opts .
 			if encErr != nil {
 				return encErr
 			}
-			l2Payload[c.formatL2Key(gen, ek)] = raw
+			fk := c.formatL2Key(gen, ek)
+			l2Payload[fk] = raw
+			l2Items = append(l2Items, l2Item{fullKey: fk, encodedKey: ek, raw: raw})
 		}
 		c.stats.sets.Add(1)
 		c.emitSet(ctx, ek, CacheTiers.L1)
@@ -451,8 +523,8 @@ func (c *TieredCache[K, V]) SetMany(ctx context.Context, entries map[K]V, opts .
 	if needL2 && len(l2Payload) > 0 {
 		l2TTL := c.effectiveL2TTL(entryOpts)
 		if c.wb != nil {
-			for fk, raw := range l2Payload {
-				c.wb.Enqueue(fk, raw, l2TTL)
+			for _, item := range l2Items {
+				c.wb.Enqueue(item.fullKey, item.encodedKey, item.raw, l2TTL, true)
 			}
 		} else if err := c.l2.SetMany(ctx, l2Payload, l2TTL); err != nil {
 			if handleErr := c.handleL2Error(ctx, "", err); handleErr != nil {
@@ -479,6 +551,7 @@ func (c *TieredCache[K, V]) DeleteMany(ctx context.Context, keys []K) Error {
 			return err
 		}
 		encodedKeys[i] = ek
+		c.bumpKeyFence(ek)
 		c.l1.delete(k, ek)
 	}
 	return c.finishDelete(ctx, encodedKeys)
@@ -497,13 +570,22 @@ func (c *TieredCache[K, V]) ApplyRemoteInvalidation(ctx context.Context, event *
 
 	switch event.Action {
 	case InvalidationActions.CLEAR:
+		c.bumpClearFence()
 		c.l1.clear()
+		if c.wb != nil {
+			c.wb.CancelAll()
+		}
 		c.genMu.Lock()
+		c.genEpoch++
 		c.genFetchedAt = time.Time{}
 		c.genMu.Unlock()
 		c.stats.clears.Add(1)
 		c.emitClear(ctx, CacheTiers.L1, event.Reason)
 	case InvalidationActions.DELETE:
+		c.bumpKeyFence(event.Keys...)
+		if c.wb != nil {
+			c.wb.CancelByEncoded(event.Keys...)
+		}
 		for _, ek := range event.Keys {
 			c.l1.deleteByEncoded(ek)
 			c.stats.deletes.Add(1)
@@ -567,10 +649,20 @@ func (c *TieredCache[K, V]) getInternal(ctx context.Context, key K, encodedKey s
 	if val, found, err := c.getL1Only(ctx, key, encodedKey); err != nil || found {
 		return val, found, err
 	}
-	return c.getL2Only(ctx, key, encodedKey)
+	fence := c.captureFence(encodedKey)
+	raw, found, err := c.getL2Raw(ctx, key, encodedKey, fence)
+	if err != nil || !found || raw.IsEmpty() {
+		return raw, found, err
+	}
+	v, _ := raw.Get()
+	cloned, cloneErr := cloneValue(v, c.cfg.CloneMode, c.copier, c.codec)
+	if cloneErr != nil {
+		return OptionalEmpty[V](), false, cloneErr
+	}
+	return OptionalOf(cloned), true, nil
 }
 
-func (c *TieredCache[K, V]) getL1Only(ctx context.Context, key K, encodedKey string) (Optional[V], bool, Error) {
+func (c *TieredCache[K, V]) getL1Raw(ctx context.Context, key K, encodedKey string) (Optional[V], bool) {
 	now := c.clock.Now()
 	entry, found, expired := c.l1.get(key, encodedKey, now)
 	if expired {
@@ -582,21 +674,30 @@ func (c *TieredCache[K, V]) getL1Only(ctx context.Context, key K, encodedKey str
 		c.stats.l1Hits.Add(1)
 		c.emitHit(ctx, encodedKey, CacheTiers.L1)
 		if entry.negative {
-			return OptionalEmpty[V](), true, nil
+			return OptionalEmpty[V](), true
 		}
-		cloned, cloneErr := cloneValue(entry.value, c.cfg.CloneMode, c.copier, c.codec)
-		if cloneErr != nil {
-			return OptionalEmpty[V](), false, cloneErr
-		}
-		return OptionalOf(cloned), true, nil
+		return OptionalOf(entry.value), true
 	}
 
 	c.stats.l1Misses.Add(1)
 	c.emitMiss(ctx, encodedKey, CacheTiers.L1)
-	return OptionalEmpty[V](), false, nil
+	return OptionalEmpty[V](), false
 }
 
-func (c *TieredCache[K, V]) getL2Only(ctx context.Context, key K, encodedKey string) (Optional[V], bool, Error) {
+func (c *TieredCache[K, V]) getL1Only(ctx context.Context, key K, encodedKey string) (Optional[V], bool, Error) {
+	raw, found := c.getL1Raw(ctx, key, encodedKey)
+	if !found || raw.IsEmpty() {
+		return raw, found, nil
+	}
+	v, _ := raw.Get()
+	cloned, cloneErr := cloneValue(v, c.cfg.CloneMode, c.copier, c.codec)
+	if cloneErr != nil {
+		return OptionalEmpty[V](), false, cloneErr
+	}
+	return OptionalOf(cloned), true, nil
+}
+
+func (c *TieredCache[K, V]) getL2Raw(ctx context.Context, key K, encodedKey string, fence fenceToken) (Optional[V], bool, Error) {
 	if c.l2 == nil {
 		return OptionalEmpty[V](), false, nil
 	}
@@ -637,23 +738,20 @@ func (c *TieredCache[K, V]) getL2Only(ctx context.Context, key K, encodedKey str
 		return OptionalEmpty[V](), false, nil
 	}
 
-	c.backfillL1(ctx, key, encodedKey, val, negative, l2Entry, now)
+	c.backfillL1(ctx, key, encodedKey, val, negative, l2Entry, now, &fence)
 	if negative {
 		return OptionalEmpty[V](), true, nil
 	}
-	cloned, cloneErr := cloneValue(val, c.cfg.CloneMode, c.copier, c.codec)
-	if cloneErr != nil {
-		return OptionalEmpty[V](), false, cloneErr
-	}
-	return OptionalOf(cloned), true, nil
+	return OptionalOf(val), true, nil
 }
 
-func (c *TieredCache[K, V]) setInternal(
+func (c *TieredCache[K, V]) setInternalFenced(
 	ctx context.Context,
 	key K,
 	encodedKey string,
 	value V,
 	entryOpts EntryOptions,
+	fence *fenceToken,
 ) Error {
 	now := c.clock.Now()
 	storedVal, cloneErr := cloneValue(value, c.cfg.CloneMode, c.copier, c.codec)
@@ -662,14 +760,16 @@ func (c *TieredCache[K, V]) setInternal(
 	}
 
 	if !entryOpts.SkipL1 && c.cfg.WriteMode != WriteModes.WRITE_AROUND {
-		c.putL1(ctx, key, encodedKey, storedVal, false, entryOpts, now)
+		c.putL1(ctx, key, encodedKey, storedVal, false, entryOpts, now, time.Time{}, fence)
 	} else if c.cfg.WriteMode == WriteModes.WRITE_AROUND {
 		c.l1.delete(key, encodedKey)
 	}
 
 	if c.l2 != nil && !entryOpts.SkipL2 {
-		if err := c.writeL2(ctx, encodedKey, value, false, c.effectiveL2TTL(entryOpts)); err != nil {
-			return err
+		if fence == nil || c.fenceValid(encodedKey, *fence) {
+			if err := c.writeL2(ctx, encodedKey, value, false, c.effectiveL2TTL(entryOpts), true); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -684,6 +784,7 @@ func (c *TieredCache[K, V]) storeNegative(
 	key K,
 	encodedKey string,
 	entryOpts EntryOptions,
+	fence fenceToken,
 ) Error {
 	now := c.clock.Now()
 	negOpts := entryOpts
@@ -694,10 +795,10 @@ func (c *TieredCache[K, V]) storeNegative(
 
 	var zero V
 	if !negOpts.SkipL1 && c.cfg.WriteMode != WriteModes.WRITE_AROUND {
-		c.putL1(ctx, key, encodedKey, zero, true, negOpts, now)
+		c.putL1(ctx, key, encodedKey, zero, true, negOpts, now, time.Time{}, &fence)
 	}
-	if c.l2 != nil && !negOpts.SkipL2 {
-		if err := c.writeL2(ctx, encodedKey, zero, true, c.cfg.NegativeCache.TTL); err != nil {
+	if c.l2 != nil && !negOpts.SkipL2 && c.fenceValid(encodedKey, fence) {
+		if err := c.writeL2(ctx, encodedKey, zero, true, c.cfg.NegativeCache.TTL, false); err != nil {
 			return err
 		}
 	}
@@ -706,7 +807,14 @@ func (c *TieredCache[K, V]) storeNegative(
 	return nil
 }
 
-func (c *TieredCache[K, V]) writeL2(ctx context.Context, encodedKey string, value V, negative bool, ttl time.Duration) Error {
+func (c *TieredCache[K, V]) writeL2(
+	ctx context.Context,
+	encodedKey string,
+	value V,
+	negative bool,
+	ttl time.Duration,
+	notify bool,
+) Error {
 	gen, err := c.currentGeneration(ctx)
 	if err != nil {
 		return c.handleL2Error(ctx, encodedKey, err)
@@ -717,7 +825,7 @@ func (c *TieredCache[K, V]) writeL2(ctx context.Context, encodedKey string, valu
 	}
 	fk := c.formatL2Key(gen, encodedKey)
 	if c.wb != nil {
-		c.wb.Enqueue(fk, raw, ttl)
+		c.wb.Enqueue(fk, encodedKey, raw, ttl, notify)
 		return nil
 	}
 	if err := c.l2.Set(ctx, fk, raw, ttl); err != nil {
@@ -727,6 +835,9 @@ func (c *TieredCache[K, V]) writeL2(ctx context.Context, encodedKey string, valu
 }
 
 func (c *TieredCache[K, V]) finishDelete(ctx context.Context, encodedKeys []string) Error {
+	if c.wb != nil {
+		c.wb.CancelByEncoded(encodedKeys...)
+	}
 	if c.l2 != nil {
 		gen, err := c.currentGeneration(ctx)
 		if err != nil {
@@ -737,9 +848,6 @@ func (c *TieredCache[K, V]) finishDelete(ctx context.Context, encodedKeys []stri
 			fullKeys := make([]string, len(encodedKeys))
 			for i, ek := range encodedKeys {
 				fullKeys[i] = c.formatL2Key(gen, ek)
-			}
-			if c.wb != nil {
-				c.wb.Cancel(fullKeys...)
 			}
 			if delErr := c.l2.Delete(ctx, fullKeys...); delErr != nil {
 				if handleErr := c.handleL2Error(ctx, "", delErr); handleErr != nil {
@@ -766,13 +874,18 @@ func (c *TieredCache[K, V]) backfillL1(
 	negative bool,
 	l2Entry L2Entry,
 	now time.Time,
+	fence *fenceToken,
 ) {
 	l1TTL := c.cfg.TTL
 	if negative {
 		l1TTL = c.cfg.NegativeCache.TTL
 	}
-	if l2Entry.HasTTL && l2Entry.TTL > 0 && (l1TTL == 0 || l2Entry.TTL < l1TTL) {
-		l1TTL = l2Entry.TTL
+	var maxDeadline time.Time
+	if l2Entry.HasTTL && l2Entry.TTL > 0 {
+		maxDeadline = now.Add(l2Entry.TTL)
+		if l1TTL == 0 || l2Entry.TTL < l1TTL {
+			l1TTL = l2Entry.TTL
+		}
 	}
 	opts := EntryOptions{
 		TTL:    l1TTL,
@@ -783,7 +896,7 @@ func (c *TieredCache[K, V]) backfillL1(
 	if negative {
 		opts.TTI = 0
 	}
-	c.putL1(ctx, key, encodedKey, value, negative, opts, now)
+	c.putL1(ctx, key, encodedKey, value, negative, opts, now, maxDeadline, fence)
 }
 
 //nolint:revive // flag-parameter: internal helper distinguishing positive vs negative L1 entries
@@ -795,6 +908,8 @@ func (c *TieredCache[K, V]) putL1(
 	negative bool,
 	opts EntryOptions,
 	now time.Time,
+	maxDeadline time.Time,
+	fence *fenceToken,
 ) {
 	ttl := c.cfg.TTL
 	if opts.HasTTL {
@@ -805,13 +920,23 @@ func (c *TieredCache[K, V]) putL1(
 		tti = opts.TTI
 	}
 
-	var expiry time.Time
-	effective := ttl
-	if tti > 0 && (effective == 0 || tti < effective) {
-		effective = tti
+	var ttlDeadline time.Time
+	if ttl > 0 {
+		ttlDeadline = now.Add(applyJitter(ttl, c.cfg.TTLJitter))
+		if !maxDeadline.IsZero() && ttlDeadline.After(maxDeadline) {
+			ttlDeadline = maxDeadline
+		}
 	}
-	if effective > 0 {
-		expiry = now.Add(applyJitter(effective, c.cfg.TTLJitter))
+
+	expiry := ttlDeadline
+	if tti > 0 {
+		ttiExpiry := now.Add(applyJitter(tti, c.cfg.TTLJitter))
+		if !maxDeadline.IsZero() && ttiExpiry.After(maxDeadline) {
+			ttiExpiry = maxDeadline
+		}
+		if expiry.IsZero() || ttiExpiry.Before(expiry) {
+			expiry = ttiExpiry
+		}
 	}
 
 	cost := opts.Cost
@@ -823,15 +948,24 @@ func (c *TieredCache[K, V]) putL1(
 		}
 	}
 
+	var allow func() bool
+	if fence != nil {
+		tok := *fence
+		allow = func() bool {
+			return c.fenceValid(encodedKey, tok)
+		}
+	}
+
 	evicted := c.l1.set(&l1Entry[K, V]{
-		key:        key,
-		encodedKey: encodedKey,
-		value:      value,
-		expiry:     expiry,
-		tti:        tti,
-		cost:       cost,
-		negative:   negative,
-	}, now)
+		key:         key,
+		encodedKey:  encodedKey,
+		value:       value,
+		expiry:      expiry,
+		ttlDeadline: ttlDeadline,
+		tti:         tti,
+		cost:        cost,
+		negative:    negative,
+	}, now, allow)
 
 	if len(evicted) > 0 {
 		evictedKeys := make([]string, 0, len(evicted))
@@ -907,24 +1041,36 @@ func (c *TieredCache[K, V]) formatL2Key(gen uint64, encodedKey string) string {
 }
 
 func (c *TieredCache[K, V]) currentGeneration(ctx context.Context) (uint64, Error) {
-	now := c.clock.Now()
-	c.genMu.RLock()
-	if !c.genFetchedAt.IsZero() && c.cfg.L2.GenRefreshTTL > 0 && now.Sub(c.genFetchedAt) < c.cfg.L2.GenRefreshTTL {
-		g := c.gen
+	for {
+		now := c.clock.Now()
+		c.genMu.RLock()
+		if !c.genFetchedAt.IsZero() && c.cfg.L2.GenRefreshTTL > 0 && now.Sub(c.genFetchedAt) < c.cfg.L2.GenRefreshTTL {
+			g := c.gen
+			c.genMu.RUnlock()
+			return g, nil
+		}
+		epoch := c.genEpoch
 		c.genMu.RUnlock()
-		return g, nil
-	}
-	c.genMu.RUnlock()
 
-	g, err := c.l2.GetGeneration(ctx, c.genKey())
-	if err != nil {
-		return 0, err
+		g, err := c.l2.GetGeneration(ctx, c.genKey())
+		if err != nil {
+			return 0, err
+		}
+
+		c.genMu.Lock()
+		if c.genEpoch == epoch {
+			c.gen = g
+			c.genFetchedAt = now
+			c.genMu.Unlock()
+			return g, nil
+		}
+		if !c.genFetchedAt.IsZero() {
+			latest := c.gen
+			c.genMu.Unlock()
+			return latest, nil
+		}
+		c.genMu.Unlock()
 	}
-	c.genMu.Lock()
-	c.gen = g
-	c.genFetchedAt = now
-	c.genMu.Unlock()
-	return g, nil
 }
 
 func (c *TieredCache[K, V]) handleL2Error(ctx context.Context, key string, err Error) Error {

@@ -84,6 +84,9 @@ func NewRepositoryCache[T any, K comparable](
 		idExtractor: idExtractor,
 		meta:        meta,
 	}
+	rc.txProvider.SetErrorHandler(func(ctx context.Context, cacheErr Error) {
+		rc.logCacheError(ctx, "Deferred transaction cache synchronization failed", cacheErr)
+	})
 	return rc, nil
 }
 
@@ -131,9 +134,21 @@ func (r *RepositoryCache[T, K]) Save(object *T, saveFn func(*T) (*T, Error)) (*T
 	if err != nil {
 		return nil, err
 	}
+	var (
+		capturedID K
+		hasID      bool
+		snapshot   *T
+	)
+	if saved != nil && r.idExtractor != nil {
+		if id, ok := r.idExtractor(saved); ok {
+			capturedID = id
+			hasID = true
+			snapshot = cache.DeepCopy(saved)
+		}
+	}
 	ctx := r.currentContext()
 	if cacheErr := r.txProvider.DeferOrRun(ctx, r.meta.TxAware, func(c context.Context) Error {
-		return r.afterSave(c, saved)
+		return r.afterSaveSnapshot(c, capturedID, hasID, snapshot)
 	}); cacheErr != nil {
 		r.logCacheError(ctx, "Save cache synchronization failed", cacheErr)
 	}
@@ -146,9 +161,21 @@ func (r *RepositoryCache[T, K]) SaveAll(objects []*T, saveFn func([]*T) ([]*T, E
 	if err != nil {
 		return nil, err
 	}
+	var entries map[K]*T
+	if r.idExtractor != nil && len(saved) > 0 {
+		entries = make(map[K]*T, len(saved))
+		for _, obj := range saved {
+			if obj == nil {
+				continue
+			}
+			if id, ok := r.idExtractor(obj); ok {
+				entries[id] = cache.DeepCopy(obj)
+			}
+		}
+	}
 	ctx := r.currentContext()
 	if cacheErr := r.txProvider.DeferOrRun(ctx, r.meta.TxAware, func(c context.Context) Error {
-		return r.afterSaveAll(c, saved)
+		return r.afterSaveAllSnapshot(c, entries)
 	}); cacheErr != nil {
 		r.logCacheError(ctx, "SaveAll cache synchronization failed", cacheErr)
 	}
@@ -160,9 +187,19 @@ func (r *RepositoryCache[T, K]) Delete(object *T, deleteFn func(*T) Error) Error
 	if err := deleteFn(object); err != nil {
 		return err
 	}
+	var (
+		capturedID K
+		hasID      bool
+	)
+	if object != nil && r.idExtractor != nil {
+		if id, ok := r.idExtractor(object); ok {
+			capturedID = id
+			hasID = true
+		}
+	}
 	ctx := r.currentContext()
 	if cacheErr := r.txProvider.DeferOrRun(ctx, r.meta.TxAware, func(c context.Context) Error {
-		return r.afterDeleteObject(c, object)
+		return r.afterDeleteSnapshot(c, capturedID, hasID)
 	}); cacheErr != nil {
 		r.logCacheError(ctx, "Delete cache invalidation failed", cacheErr)
 	}
@@ -176,10 +213,14 @@ func (r *RepositoryCache[T, K]) DeleteById(id K, deleteFn func(K) Error) Error {
 	}
 	ctx := r.currentContext()
 	if cacheErr := r.txProvider.DeferOrRun(ctx, r.meta.TxAware, func(c context.Context) Error {
+		var firstErr Error
 		if err := r.entityCache.Delete(c, id); err != nil {
-			return err
+			firstErr = err
 		}
-		return r.InvalidateQueries(c)
+		if err := r.InvalidateQueries(c); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return firstErr
 	}); cacheErr != nil {
 		r.logCacheError(ctx, "DeleteById cache invalidation failed", cacheErr)
 	}
@@ -216,68 +257,76 @@ func (r *RepositoryCache[T, K]) InvalidateAll(ctx context.Context) Error {
 	return firstErr
 }
 
-func (r *RepositoryCache[T, K]) afterSave(ctx context.Context, saved *T) Error {
-	if saved != nil && r.idExtractor != nil {
-		if id, ok := r.idExtractor(saved); ok {
-			if err := r.entityCache.Set(ctx, id, saved); err != nil {
-				return err
-			}
+//nolint:revive // flag-parameter: hasID distinguishes extracted IDs from zero-value keys
+func (r *RepositoryCache[T, K]) afterSaveSnapshot(ctx context.Context, id K, hasID bool, snapshot *T) Error {
+	var firstErr Error
+	if hasID {
+		if err := r.entityCache.Set(ctx, id, snapshot); err != nil {
+			firstErr = err
 		}
 	}
-	return r.InvalidateQueries(ctx)
+	if err := r.InvalidateQueries(ctx); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }
 
-func (r *RepositoryCache[T, K]) afterSaveAll(ctx context.Context, saved []*T) Error {
-	if r.idExtractor != nil && len(saved) > 0 {
-		entries := make(map[K]*T, len(saved))
-		for _, obj := range saved {
-			if obj == nil {
-				continue
-			}
-			if id, ok := r.idExtractor(obj); ok {
-				entries[id] = obj
-			}
-		}
-		if len(entries) > 0 {
-			if err := r.entityCache.SetMany(ctx, entries); err != nil {
-				return err
-			}
+func (r *RepositoryCache[T, K]) afterSaveAllSnapshot(ctx context.Context, entries map[K]*T) Error {
+	var firstErr Error
+	if len(entries) > 0 {
+		if err := r.entityCache.SetMany(ctx, entries); err != nil {
+			firstErr = err
 		}
 	}
-	return r.InvalidateQueries(ctx)
+	if err := r.InvalidateQueries(ctx); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }
 
-func (r *RepositoryCache[T, K]) afterDeleteObject(ctx context.Context, object *T) Error {
-	if object != nil && r.idExtractor != nil {
-		if id, ok := r.idExtractor(object); ok {
-			if err := r.entityCache.Delete(ctx, id); err != nil {
-				return err
-			}
-			return r.InvalidateQueries(ctx)
+//nolint:revive // flag-parameter: hasID distinguishes extracted IDs from zero-value keys
+func (r *RepositoryCache[T, K]) afterDeleteSnapshot(ctx context.Context, id K, hasID bool) Error {
+	if hasID {
+		var firstErr Error
+		if err := r.entityCache.Delete(ctx, id); err != nil {
+			firstErr = err
 		}
+		if err := r.InvalidateQueries(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return firstErr
 	}
 	return r.InvalidateAll(ctx)
 }
 
 func (r *RepositoryCache[T, K]) queryCacheFor(fieldMeta *FieldCacheMetadata) (Cache[string, any], Error) {
+	explicitTarget := false
 	targetName := r.meta.QueryRegion
 	if fieldMeta.Name != "" {
 		targetName = fieldMeta.Name
+		explicitTarget = true
 	} else if fieldMeta.Region != "" {
 		targetName = fieldMeta.Region
+		explicitTarget = true
+	}
+	l1Only := r.meta.L1Only || fieldMeta.L1Only
+	if l1Only && !r.meta.L1Only && !explicitTarget {
+		// Isolate per-field L1-only queries into a dedicated L1-only region so reads never hit L2.
+		targetName = r.meta.QueryRegion + ".l1"
 	}
 
 	r.queryCacheMu.Lock()
 	defer r.queryCacheMu.Unlock()
-	if existing, ok := r.queryCaches[targetName]; ok {
-		return existing, nil
-	}
+
 	base := r.manager.ConfigFor(targetName)
 	cfg := buildQueryConfig(&base, &r.meta, fieldMeta)
 	opts := []CacheOption[string, any]{WithConfig[string, any](cfg)}
-	if r.meta.L1Only || fieldMeta.L1Only {
+	if l1Only {
 		opts = append(opts, WithDisableL2[string, any]())
 	}
+
+	// Delegate lookup and L1-only compatibility checks to cache.GetCache so an existing
+	// L2-backed region can never be silently reused by an L1-only field.
 	qc, err := cache.GetCache[string, any](r.manager, targetName, opts...)
 	if err != nil {
 		return nil, err

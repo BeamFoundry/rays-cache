@@ -26,6 +26,22 @@ func newFlightGroup[K comparable, V any]() *flightGroup[K, V] {
 	}
 }
 
+// Forget detaches any in-flight call for key so callers arriving after a Delete
+// start a fresh load instead of joining a stale in-flight result.
+func (g *flightGroup[K, V]) Forget(key K) {
+	g.mu.Lock()
+	delete(g.calls, key)
+	g.mu.Unlock()
+}
+
+// ForgetAll detaches all in-flight calls so callers arriving after a Clear
+// start fresh loads instead of joining stale in-flight results.
+func (g *flightGroup[K, V]) ForgetAll() {
+	g.mu.Lock()
+	clear(g.calls)
+	g.mu.Unlock()
+}
+
 // Do coalesces concurrent calls for the same key. If ctx is canceled while waiting on an in-flight
 // call started by another caller, only the canceled caller returns early without aborting the shared load.
 // Panics inside fn are recovered and returned as a PanicError so no key can ever become stuck.
@@ -60,7 +76,9 @@ func (g *flightGroup[K, V]) Do(
 				call.val = OptionalEmpty[V]()
 			}
 			g.mu.Lock()
-			delete(g.calls, key)
+			if g.calls[key] == call {
+				delete(g.calls, key)
+			}
 			g.mu.Unlock()
 			close(call.done)
 		}()

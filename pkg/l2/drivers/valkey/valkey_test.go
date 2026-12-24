@@ -178,12 +178,13 @@ var _ = Describe("Valkey L2Store Driver", func() {
 		Expect(many).To(HaveLen(2))
 		Expect(many["k3"].HasTTL).To(BeTrue())
 
-		// Delete
+		// Delete (single key and multi-key cluster-safe DoMulti DEL)
 		Expect(store.Delete(ctx)).NotTo(HaveOccurred())
 		Expect(store.Delete(ctx, "k1")).NotTo(HaveOccurred())
 		opt, err = store.Get(ctx, "k1")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(opt.IsEmpty()).To(BeTrue())
+		Expect(store.Delete(ctx, "k3", "k4")).NotTo(HaveOccurred())
 
 		// Generation
 		gen, err := store.GetGeneration(ctx, "gen")
@@ -220,6 +221,7 @@ var _ = Describe("Valkey L2Store Driver", func() {
 
 		fake.delErr = boom
 		Expect(store.Delete(ctx, "k2")).To(HaveOccurred())
+		Expect(store.Delete(ctx, "k2", "k3")).To(HaveOccurred())
 		fake.delErr = nil
 
 		fake.incrErr = boom

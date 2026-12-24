@@ -213,8 +213,21 @@ func (s *Store) Delete(ctx context.Context, keys ...string) Error {
 	if len(keys) == 0 {
 		return nil
 	}
-	if err := s.client.Do(ctx, s.client.B().Del().Key(keys...).Build()).Error(); err != nil {
-		return NewCacheWrappedError(CacheL2ErrorName, err, "store", s.name)
+	if len(keys) == 1 {
+		if err := s.client.Do(ctx, s.client.B().Del().Key(keys[0]).Build()).Error(); err != nil {
+			return NewCacheWrappedError(CacheL2ErrorName, err, "store", s.name, "key", keys[0])
+		}
+		return nil
+	}
+	// Issue single-key DEL commands via DoMulti so Valkey Cluster routes each key to its own slot.
+	cmds := make([]vk.Completed, len(keys))
+	for i, k := range keys {
+		cmds[i] = s.client.B().Del().Key(k).Build()
+	}
+	for _, r := range s.client.DoMulti(ctx, cmds...) {
+		if err := r.Error(); err != nil {
+			return NewCacheWrappedError(CacheL2ErrorName, err, "store", s.name)
+		}
 	}
 	return nil
 }

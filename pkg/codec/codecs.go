@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/gob"
 	"encoding/json"
+	"reflect"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/vmihailenco/msgpack/v5"
@@ -38,6 +39,9 @@ type GobCodec struct{}
 func (GobCodec) Name() string { return CodecTypes.GOB.String() }
 
 func (GobCodec) Marshal(value any) ([]byte, Error) {
+	if rv := reflect.ValueOf(value); rv.Kind() == reflect.Pointer && rv.IsNil() {
+		return nil, NewCacheError(CacheCodecErrorName, "gob cannot encode typed nil pointer")
+	}
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(value); err != nil {
 		return nil, NewCacheWrappedError(CacheCodecErrorName, err)

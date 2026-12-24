@@ -176,8 +176,11 @@ func (s *Store) GetMany(ctx context.Context, keys []string) (map[string]L2Entry,
 	}
 	for i, k := range keys {
 		val, err := getCmds[i].Bytes()
-		if errors.Is(err, goredis.Nil) {
-			continue
+		if err != nil {
+			if errors.Is(err, goredis.Nil) {
+				continue
+			}
+			return nil, NewCacheWrappedError(CacheL2ErrorName, err, "store", s.name, "key", k)
 		}
 		entry := L2Entry{Value: val}
 		if ttl, ttlErr := ttlCmds[i].Result(); ttlErr == nil && ttl > 0 {
@@ -214,7 +217,18 @@ func (s *Store) Delete(ctx context.Context, keys ...string) Error {
 	if len(keys) == 0 {
 		return nil
 	}
-	if err := s.client.Del(ctx, keys...).Err(); err != nil {
+	if len(keys) == 1 {
+		if err := s.client.Del(ctx, keys[0]).Err(); err != nil {
+			return NewCacheWrappedError(CacheL2ErrorName, err, "store", s.name, "key", keys[0])
+		}
+		return nil
+	}
+	// Issue single-key DEL commands in a pipeline so Redis Cluster routes each key to its own slot.
+	pipe := s.client.Pipeline()
+	for _, k := range keys {
+		pipe.Del(ctx, k)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
 		return NewCacheWrappedError(CacheL2ErrorName, err, "store", s.name)
 	}
 	return nil

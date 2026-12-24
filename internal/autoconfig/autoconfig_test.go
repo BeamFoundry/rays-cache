@@ -92,10 +92,35 @@ var _ = Describe("Cache Autoconfig", func() {
 			},
 			"caches": map[string]any{
 				"sessions": map[string]any{
-					"policy":       "FIFO",
-					"customPolicy": "x",
+					"policy":          "FIFO",
+					"customPolicy":    "x",
+					"maxEntries":      0,
+					"maxCost":         0,
+					"shards":          1,
+					"ttl":             "0s",
+					"tti":             "0s",
+					"ttlJitter":       0.0,
+					"janitorInterval": "0s",
+					"negativeCache": map[string]any{
+						"enabled": false,
+						"ttl":     "0s",
+					},
 					"l2": map[string]any{
-						"provider": "redis:primary",
+						"provider":      "redis:primary",
+						"ttl":           "0s",
+						"genRefreshTtl": "0s",
+					},
+					"writeBehind": map[string]any{
+						"bufferSize":    32,
+						"batchSize":     8,
+						"flushInterval": "10ms",
+					},
+					"invalidation": map[string]any{
+						"propagateWrites":      false,
+						"propagateDeletes":     false,
+						"propagateClears":      false,
+						"propagateEvictions":   false,
+						"propagateExpirations": false,
 					},
 				},
 			},
@@ -128,7 +153,26 @@ var _ = Describe("Cache Autoconfig", func() {
 		sessCfg := mgr.ConfigFor("sessions")
 		Expect(sessCfg.Policy).To(Equal(EvictionPolicies.FIFO))
 		Expect(sessCfg.CustomPolicy).To(Equal("x"))
+		Expect(sessCfg.MaxEntries).To(Equal(0))
+		Expect(sessCfg.MaxCost).To(Equal(int64(0)))
+		Expect(sessCfg.Shards).To(Equal(1))
+		Expect(sessCfg.TTL).To(Equal(time.Duration(0)))
+		Expect(sessCfg.TTI).To(Equal(time.Duration(0)))
+		Expect(sessCfg.TTLJitter).To(Equal(0.0))
+		Expect(sessCfg.JanitorInterval).To(Equal(time.Duration(0)))
+		Expect(sessCfg.NegativeCache.Enabled).To(BeFalse())
+		Expect(sessCfg.NegativeCache.TTL).To(Equal(time.Duration(0)))
 		Expect(sessCfg.L2.Provider).To(Equal("redis:primary"))
+		Expect(sessCfg.L2.TTL).To(Equal(time.Duration(0)))
+		Expect(sessCfg.L2.GenRefreshTTL).To(Equal(time.Duration(0)))
+		Expect(sessCfg.WriteBehind.BufferSize).To(Equal(32))
+		Expect(sessCfg.WriteBehind.BatchSize).To(Equal(8))
+		Expect(sessCfg.WriteBehind.FlushInterval).To(Equal(10 * time.Millisecond))
+		Expect(sessCfg.Invalidation.PropagateWrites).To(BeFalse())
+		Expect(sessCfg.Invalidation.PropagateDeletes).To(BeFalse())
+		Expect(sessCfg.Invalidation.PropagateClears).To(BeFalse())
+		Expect(sessCfg.Invalidation.PropagateEvictions).To(BeFalse())
+		Expect(sessCfg.Invalidation.PropagateExpirations).To(BeFalse())
 
 		c, err := cache.GetCache[string, string](mgr, "other")
 		Expect(err).NotTo(HaveOccurred())
@@ -157,5 +201,23 @@ var _ = Describe("Cache Autoconfig", func() {
 		bus.SetSubscribeError(NewCacheError(CacheErrorName, "sub failed"))
 		AddBeamFor(&failingBusBean{bus: bus})
 		Expect(GetContainer().Initialize()).To(HaveOccurred())
+	})
+
+	It("rejects invalid enum values in defaults and named cache configs", func() {
+		invalidEnums := []map[string]any{
+			{"defaults": map[string]any{"policy": "NO_SUCH_POLICY"}},
+			{"defaults": map[string]any{"cloneMode": "NO_SUCH_CLONE"}},
+			{"defaults": map[string]any{"codec": "NO_SUCH_CODEC"}},
+			{"defaults": map[string]any{"compression": "NO_SUCH_COMP"}},
+			{"defaults": map[string]any{"writeMode": "NO_SUCH_WRITE"}},
+			{"defaults": map[string]any{"failMode": "NO_SUCH_FAIL"}},
+			{"caches": map[string]any{"bad": map[string]any{"policy": "NO_SUCH_POLICY"}}},
+		}
+		for _, cfgMap := range invalidEnums {
+			GetContainer().Reset()
+			GetContainer().EnableScanning()
+			Expect(GetContainer().LoadConfigAt(cfgMap, "rays.cache")).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+		}
 	})
 })

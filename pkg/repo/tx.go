@@ -27,6 +27,7 @@ type txState struct {
 type CacheTransactionProvider struct {
 	txManager TransactionManager
 	local     routine.ThreadLocal[*txState]
+	onError   func(context.Context, Error)
 }
 
 // NewCacheTransactionProvider creates a goroutine-local [CacheTransactionProvider].
@@ -37,11 +38,26 @@ func NewCacheTransactionProvider(txManager TransactionManager) *CacheTransaction
 	}
 }
 
+// SetErrorHandler registers a callback invoked when a deferred post-commit cache operation fails.
+// Deferred cache failures are reported via this handler (and retained on [Error]) rather than
+// returned from [Commit], so a cache error never fails an already-committed database transaction.
+func (p *CacheTransactionProvider) SetErrorHandler(fn func(context.Context, Error)) {
+	p.onError = fn
+}
+
 func (p *CacheTransactionProvider) Start() Error {
 	p.local.Set(&txState{active: true})
 	return nil
 }
 
+// Commit runs all deferred cache operations queued during the transaction.
+// Cache errors are reported via the configured error handler and recorded on the provider
+// without returning a commit failure to [TransactionManager], preserving the committed
+// database transaction result.
+//
+// TODO(rays): Migrate deferred cache publication to TransactionManager.AfterCommit once
+// AfterCommit is implemented in github.com/BeamFoundry/rays, so multi-provider transactions
+// publish cache updates strictly after every backing database provider has committed.
 func (p *CacheTransactionProvider) Commit() Error {
 	st := p.local.Get()
 	if st == nil || !st.active {
@@ -52,13 +68,17 @@ func (p *CacheTransactionProvider) Commit() Error {
 	st.committed = true
 	st.active = false
 
-	var firstErr Error
 	for _, op := range ops {
-		if err := op.fn(op.ctx); err != nil && firstErr == nil {
-			firstErr = err
+		if err := op.fn(op.ctx); err != nil {
+			if st.err == nil {
+				st.err = err
+			}
+			if p.onError != nil {
+				p.onError(op.ctx, err)
+			}
 		}
 	}
-	return firstErr
+	return nil
 }
 
 func (p *CacheTransactionProvider) Rollback() Error {

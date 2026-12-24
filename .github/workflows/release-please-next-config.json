@@ -9,6 +9,7 @@
       "versioning": "prerelease",
       "prerelease": true,
       "prerelease-type": "rc.1",
+      "draft": true,
       "skip-changelog": true,
       "extra-files": [
         { "type": "generic", "path": "pkg/l2/drivers/redis/go.mod" },

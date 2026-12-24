@@ -3,6 +3,7 @@ package core_test
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +43,14 @@ func (k stringerKey) String() string {
 type structKey struct {
 	A string
 	B int
+}
+
+type sameTextKey struct {
+	id int
+}
+
+func (sameTextKey) MarshalText() ([]byte, error) {
+	return []byte("same"), nil
 }
 
 var _ = Describe("Core types, config, and key encoding", func() {
@@ -90,6 +99,10 @@ var _ = Describe("Core types, config, and key encoding", func() {
 
 			bad = cfg
 			bad.TTLJitter = 1.5
+			Expect(bad.Validate()).To(HaveOccurred())
+
+			bad = cfg
+			bad.TTLJitter = math.NaN()
 			Expect(bad.Validate()).To(HaveOccurred())
 
 			bad = cfg
@@ -222,6 +235,50 @@ var _ = Describe("Core types, config, and key encoding", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(f64).NotTo(BeEmpty())
 
+			// Positive and negative zero encode identically across float32, float64, and named/nested floats
+			negZero32 := float32(math.Copysign(0, -1))
+			posZero32 := float32(0)
+			Expect(DefaultKeyEncoder[float32]{}.EncodeKey(negZero32)).To(Equal("0"))
+			Expect(DefaultKeyEncoder[float32]{}.EncodeKey(posZero32)).To(Equal("0"))
+			negZero64 := math.Copysign(0, -1)
+			Expect(DefaultKeyEncoder[float64]{}.EncodeKey(negZero64)).To(Equal("0"))
+			Expect(DefaultKeyEncoder[float64]{}.EncodeKey(0.0)).To(Equal("0"))
+
+			type namedF32 float32
+			type namedF64 float64
+			nf32Neg, err := DefaultKeyEncoder[namedF32]{}.EncodeKey(namedF32(negZero32))
+			Expect(err).NotTo(HaveOccurred())
+			nf32Pos, err := DefaultKeyEncoder[namedF32]{}.EncodeKey(namedF32(posZero32))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(nf32Neg).To(Equal(nf32Pos))
+			nf64Neg, err := DefaultKeyEncoder[namedF64]{}.EncodeKey(namedF64(negZero64))
+			Expect(err).NotTo(HaveOccurred())
+			nf64Pos, err := DefaultKeyEncoder[namedF64]{}.EncodeKey(namedF64(0))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(nf64Neg).To(Equal(nf64Pos))
+
+			// Pointer keys (top-level and inside structs/interfaces) are rejected by DefaultKeyEncoder
+			x := 42
+			_, err = DefaultKeyEncoder[*int]{}.EncodeKey(&x)
+			Expect(err).To(HaveOccurred())
+			_, err = DefaultKeyEncoder[*textKey]{}.EncodeKey(nil)
+			Expect(err).To(HaveOccurred())
+			type ptrStructKey struct{ P *int }
+			_, err = DefaultKeyEncoder[ptrStructKey]{}.EncodeKey(ptrStructKey{P: &x})
+			Expect(err).To(HaveOccurred())
+
+			// Interface-typed keys preserve runtime type identity
+			ki1, err := DefaultKeyEncoder[any]{}.EncodeKey(int(1))
+			Expect(err).NotTo(HaveOccurred())
+			ki2, err := DefaultKeyEncoder[any]{}.EncodeKey(int64(1))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ki1).NotTo(Equal(ki2))
+			knil, err := DefaultKeyEncoder[any]{}.EncodeKey(nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(knil).To(Equal("nil"))
+			_, err = DefaultKeyEncoder[any]{}.EncodeKey(&x)
+			Expect(err).To(HaveOccurred())
+
 			tk, err := DefaultKeyEncoder[textKey]{}.EncodeKey(textKey{val: "ok"})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(tk).To(Equal("txt:ok"))
@@ -291,6 +348,76 @@ var _ = Describe("Core types, config, and key encoding", func() {
 			hashed, err := EncodeArgsKey("long", longStr)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(hashed).To(HavePrefix("h:"))
+
+			// Runtime type identity in EncodeArgsKey
+			type myInt int
+			a1, err := EncodeArgsKey("q", int(1))
+			Expect(err).NotTo(HaveOccurred())
+			a2, err := EncodeArgsKey("q", int64(1))
+			Expect(err).NotTo(HaveOccurred())
+			a3, err := EncodeArgsKey("q", myInt(1))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(a1).NotTo(Equal(a2))
+			Expect(a1).NotTo(Equal(a3))
+
+			var nilIntPtr *int
+			var nilStrPtr *string
+			tn1, err := EncodeArgsKey("tn", nilIntPtr)
+			Expect(err).NotTo(HaveOccurred())
+			tn2, err := EncodeArgsKey("tn", nilStrPtr)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(tn1).NotTo(Equal(tn2))
+
+			// Struct holding a nil interface field
+			type ifaceHolder struct{ V any }
+			_, err = EncodeArgsKey("iface", ifaceHolder{V: nil})
+			Expect(err).NotTo(HaveOccurred())
+
+			// Float zero normalization inside maps
+			mDup := map[any]int{float32(0): 1, float32(math.Copysign(0, -1)): 1}
+			_, err = EncodeArgsKey("mapf", mDup)
+			Expect(err).NotTo(HaveOccurred())
+
+			// Cyclic pointer, slice, and map return CacheCodecError
+			type cycNode struct{ Next *cycNode }
+			cn := &cycNode{}
+			cn.Next = cn
+			_, err = EncodeArgsKey("cycPtr", cn)
+			Expect(err).To(HaveOccurred())
+
+			cycSlice := make([]any, 1)
+			cycSlice[0] = cycSlice
+			_, err = EncodeArgsKey("cycSlice", cycSlice)
+			Expect(err).To(HaveOccurred())
+
+			cycMap := make(map[string]any)
+			cycMap["self"] = cycMap
+			_, err = EncodeArgsKey("cycMap", cycMap)
+			Expect(err).To(HaveOccurred())
+
+			// Exponential DAG hits step/byte complexity budget before OOM
+			type dagNode struct{ L, R *dagNode }
+			leaf := &dagNode{}
+			cur := leaf
+			for range 20 {
+				cur = &dagNode{L: cur, R: cur}
+			}
+			_, err = EncodeArgsKey("dag", cur)
+			Expect(err).To(HaveOccurred())
+
+			// Oversized string and oversized TextMarshaler hit byte budget
+			_, err = EncodeArgsKey("hugeStr", strings.Repeat("a", 70*1024))
+			Expect(err).To(HaveOccurred())
+			_, err = EncodeArgsKey("hugeTM", textKey{val: strings.Repeat("b", 70*1024)})
+			Expect(err).To(HaveOccurred())
+
+			// Deterministic map ordering with duplicate encoded keys (tie-breaker on value)
+			dupMap := map[sameTextKey]int{{id: 1}: 10, {id: 2}: 20}
+			dm1, err := EncodeArgsKey("dupMap", dupMap)
+			Expect(err).NotTo(HaveOccurred())
+			dm2, err := EncodeArgsKey("dupMap", dupMap)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(dm1).To(Equal(dm2))
 		})
 	})
 })
