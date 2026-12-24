@@ -789,6 +789,20 @@ var _ = Describe("Tiered Cache, L1, Singleflight, WriteBehind, Clone, and Manage
 				CacheName:  "users",
 				Action:     InvalidationActions.CLEAR,
 			})).NotTo(HaveOccurred())
+			// Cache registered with custom KeyPrefix receives events matching its own prefix
+			customPfxCache, err := cache.GetCache[string, string](mgr, "custom-pfx", WithKeyPrefix[string, string]("other:prefix"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(customPfxCache.Set(ctx, "k", "v")).NotTo(HaveOccurred())
+			Expect(mgr.ApplyRemoteInvalidation(ctx, &InvalidationEvent{
+				InstanceID: "peer",
+				KeyPrefix:  "other:prefix",
+				CacheName:  "custom-pfx",
+				Action:     InvalidationActions.CLEAR,
+			})).NotTo(HaveOccurred())
+			optCustom, err := customPfxCache.Get(ctx, "k")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(optCustom.IsEmpty()).To(BeTrue())
+
 			Expect(mgr.ApplyRemoteInvalidation(ctx, &InvalidationEvent{
 				InstanceID: "peer",
 				KeyPrefix:  "other:prefix",

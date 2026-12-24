@@ -612,7 +612,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			outs := wrappedOptEmpty([]reflect.Value{reflect.ValueOf("none")})
 			Expect(outs[0].Interface().(Optional[*userEntity]).IsEmpty()).To(BeTrue())
 
-			// Poison query cache with wrong type -> treated as cache miss and falls back to baseFn!
+			// Poison L1-only query cache with wrong type -> treated as cache miss and falls back to baseFn!
 			qCache, err := cache.GetCache[string, any](mgr, "edge.queries")
 			Expect(err).NotTo(HaveOccurred())
 			kPoison, err := EncodeArgsKey("QOptEmpty", "poison")
@@ -621,32 +621,57 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			outs = wrappedOptEmpty([]reflect.Value{reflect.ValueOf("poison")})
 			Expect(outs[0].Interface().(Optional[*userEntity]).IsEmpty()).To(BeTrue())
 
-			// Poison with bad wire payloads and nil to cover decodeQueryResult miss branches
-			for _, badVal := range []any{nil, "\x00rq:o:{bad", "\x00rq:v:{bad"} {
-				Expect(qCache.Set(ctx, kPoison, badVal)).NotTo(HaveOccurred())
-				outs = wrappedOptEmpty([]reflect.Value{reflect.ValueOf("poison")})
-				Expect(outs[0].Interface().(Optional[*userEntity]).IsEmpty()).To(BeTrue())
+			// L1-only string query returning a value matching a reserved wire prefix ("\x00rq:n") preserves it verbatim!
+			fRawStr := reflect.StructField{
+				Name: "QRawStr",
+				Type: reflect.TypeFor[func(string) string](),
+				Tag:  reflect.StructTag(`@:"Cache{l1Only=true}"`),
 			}
-			// Optional wire prefix on non-Optional return type treated as miss
-			fCountMiss, _ := rtEdge.FieldByName("QCount")
-			countMissCalls := 0
-			wrappedCountMiss, err := rc.WrapQueryFunc(&fCountMiss, func([]reflect.Value) []reflect.Value {
-				countMissCalls++
-				return []reflect.Value{reflect.ValueOf(int64(99))}
+			rawStrCalls := 0
+			wrappedRawStr, err := rc.WrapQueryFunc(&fRawStr, func([]reflect.Value) []reflect.Value {
+				rawStrCalls++
+				return []reflect.Value{reflect.ValueOf("\x00rq:n")}
 			})
 			Expect(err).NotTo(HaveOccurred())
-			qcCount, err := cache.GetCache[string, any](mgr, "edge.count")
-			Expect(err).NotTo(HaveOccurred())
-			kCountMiss, err := EncodeArgsKey("QCount", "opt-mismatch")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(qcCount.Set(ctx, kCountMiss, "\x00rq:o:123")).NotTo(HaveOccurred())
-			Expect(wrappedCountMiss([]reflect.Value{reflect.ValueOf("opt-mismatch")})[0].Int()).To(Equal(int64(99)))
-			Expect(countMissCalls).To(Equal(1))
+			Expect(wrappedRawStr([]reflect.Value{reflect.ValueOf("sentinel")})[0].String()).To(Equal("\x00rq:n"))
+			Expect(wrappedRawStr([]reflect.Value{reflect.ValueOf("sentinel")})[0].String()).To(Equal("\x00rq:n"))
+			Expect(rawStrCalls).To(Equal(1))
 
-			// Direct assignable raw value in cache (not wire-encoded) still hits cleanly
-			Expect(qcCount.Set(ctx, kCountMiss, int64(77))).NotTo(HaveOccurred())
-			Expect(wrappedCountMiss([]reflect.Value{reflect.ValueOf("opt-mismatch")})[0].Int()).To(Equal(int64(77)))
-			Expect(countMissCalls).To(Equal(1))
+			// Already-canceled context bypasses GetOrLoad directly to baseFn
+			canceledCtx, cancelPre := context.WithCancel(ctx)
+			cancelPre()
+			txMgr.SetContext(canceledCtx)
+			Expect(wrappedRawStr([]reflect.Value{reflect.ValueOf("pre-cancel")})[0].String()).To(Equal("\x00rq:n"))
+			txMgr.ClearContext()
+
+			// Mid-flight context cancellation waits for running loader completion without racing or double-running baseFn
+			midCtx, cancelMid := context.WithCancel(ctx)
+			fMid := reflect.StructField{
+				Name: "QMidCancel",
+				Type: reflect.TypeFor[func(string) string](),
+				Tag:  reflect.StructTag(`@:"Cache{l1Only=true}"`),
+			}
+			midStarted := make(chan struct{})
+			midRelease := make(chan struct{})
+			midCalls := 0
+			wrappedMid, err := rc.WrapQueryFunc(&fMid, func([]reflect.Value) []reflect.Value {
+				midCalls++
+				close(midStarted)
+				<-midRelease
+				return []reflect.Value{reflect.ValueOf("mid-result")}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			midDone := make(chan string, 1)
+			go func() {
+				txMgr.SetContext(midCtx)
+				defer txMgr.ClearContext()
+				midDone <- wrappedMid([]reflect.Value{reflect.ValueOf("k")})[0].String()
+			}()
+			Eventually(midStarted, time.Second).Should(BeClosed())
+			cancelMid()
+			close(midRelease)
+			Eventually(midDone, time.Second).Should(Receive(Equal("mid-result")))
+			Expect(midCalls).To(Equal(1))
 
 			// Lossless L1-only query caching preserves json:"-" and unexported fields without JSON stripping
 			type secretRecord struct {
@@ -670,11 +695,6 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			Expect(losslessCalls).To(Equal(1))
 			Expect(r1).To(Equal(secretRecord{Public: "pub", Hidden: "secret", private: "priv"}))
 			Expect(r2).To(Equal(r1))
-
-			// Optional wire payload decoding to nil inner value fails SetAnyValue -> treated as miss
-			Expect(qCache.Set(ctx, kPoison, "\x00rq:o:null")).NotTo(HaveOccurred())
-			outs = wrappedOptEmpty([]reflect.Value{reflect.ValueOf("poison")})
-			Expect(outs[0].Interface().(Optional[*userEntity]).IsEmpty()).To(BeTrue())
 
 			// QEvict: error return skips eviction, dynamic func skips eviction, unencodable arg skips eviction
 			fEv, _ := rtEdge.FieldByName("QEvict")
@@ -931,6 +951,32 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			close(staleProceed)
 			Eventually(staleDone, time.Second).Should(BeClosed())
 			Expect(wStale([]reflect.Value{reflect.ValueOf("race")})[0].Interface().(*userEntity).Name).To(Equal("FreshAfterSave"))
+
+			// L2-enabled query cache: bad wire payloads & Optional-prefix mismatches are treated as cache misses
+			l2QC, err := cache.GetCache[string, any](mgr1, "l2users.q")
+			Expect(err).NotTo(HaveOccurred())
+			kBadOpt, err := EncodeArgsKey("FindOpt", "bad-wire")
+			Expect(err).NotTo(HaveOccurred())
+			for _, badWire := range []string{"\x00rq:o:{bad", "\x00rq:o:null", "\x00rq:v:{bad"} {
+				Expect(l2QC.Set(context.Background(), kBadOpt, badWire)).NotTo(HaveOccurred())
+				Expect(wOpt1([]reflect.Value{reflect.ValueOf("bad-wire")})[0].Interface().(Optional[*userEntity]).IsPresent()).To(BeTrue())
+			}
+			fL2Count := reflect.StructField{
+				Name: "L2Count",
+				Type: reflect.TypeFor[func(string) int64](),
+				Tag:  reflect.StructTag(`@:"Cache"`),
+			}
+			l2CountCalls := 0
+			wL2Count, err := rc1.WrapQueryFunc(&fL2Count, func([]reflect.Value) []reflect.Value {
+				l2CountCalls++
+				return []reflect.Value{reflect.ValueOf(int64(42))}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			kBadCount, err := EncodeArgsKey("L2Count", "opt-on-int")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(l2QC.Set(context.Background(), kBadCount, "\x00rq:o:123")).NotTo(HaveOccurred())
+			Expect(wL2Count([]reflect.Value{reflect.ValueOf("opt-on-int")})[0].Int()).To(Equal(int64(42)))
+			Expect(l2CountCalls).To(Equal(1))
 
 			// L2-enabled query cache: negative cache wire sentinel, non-JSON-marshalable struct/Optional errors,
 			// and fake Optional-like structs with mismatched method signatures

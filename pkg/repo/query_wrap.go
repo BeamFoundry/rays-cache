@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"strings"
+	"sync/atomic"
 
 	. "github.com/BeamFoundry/rays-cache/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
@@ -28,6 +29,13 @@ var (
 )
 
 type queryNilSentinel struct{}
+
+type baseError = Error
+
+type bypassQueryFillError struct {
+	baseError
+	outs []reflect.Value
+}
 
 type l2CapableCache interface {
 	HasL2() bool
@@ -115,18 +123,27 @@ func (r *RepositoryCache[T, K]) WrapQueryFunc(
 		}
 
 		ctx := r.currentContext()
-		var directOuts []reflect.Value
+		if ctx.Err() != nil {
+			return baseFn(args)
+		}
+
+		var loaderStarted atomic.Bool
+		loaderDone := make(chan struct{})
+		var loaderOuts []reflect.Value
+
 		cached, loadErr := qc.GetOrLoad(ctx, cacheKey, func(_ context.Context) (Optional[any], Error) {
+			loaderStarted.Store(true)
+			defer close(loaderDone)
+
 			outs := baseFn(args)
+			loaderOuts = outs
 			if hasErrOut && !outs[len(outs)-1].IsNil() {
-				directOuts = outs
-				return OptionalEmpty[any](), errBypassQueryFill
+				return OptionalEmpty[any](), &bypassQueryFillError{baseError: errBypassQueryFill, outs: outs}
 			}
 			primaryVal := outs[0]
 			if isEmptyResult(primaryVal) {
 				if !cacheNil {
-					directOuts = outs
-					return OptionalEmpty[any](), errBypassQueryFill
+					return OptionalEmpty[any](), &bypassQueryFillError{baseError: errBypassQueryFill, outs: outs}
 				}
 				if useWireEncoding {
 					return OptionalOf[any](queryWireNil), nil
@@ -140,24 +157,25 @@ func (r *RepositoryCache[T, K]) WrapQueryFunc(
 			encodedVal, encErr := encodeQueryResult(primaryOutType, primaryVal)
 			if encErr != nil {
 				r.logCacheError(ctx, "Failed to encode query result for caching", encErr)
-				directOuts = outs
-				return OptionalEmpty[any](), errBypassQueryFill
+				return OptionalEmpty[any](), &bypassQueryFillError{baseError: errBypassQueryFill, outs: outs}
 			}
 			return OptionalOf[any](encodedVal), nil
 		}, entryOpts...)
 
 		if loadErr != nil {
-			if directOuts != nil {
-				return directOuts
+			if bypass, ok := loadErr.(*bypassQueryFillError); ok {
+				return bypass.outs
 			}
-			if loadErr != errBypassQueryFill {
-				r.logCacheError(ctx, "Failed to execute query cache lookup", loadErr)
+			if loaderStarted.Load() {
+				<-loaderDone
+				return loaderOuts
 			}
+			r.logCacheError(ctx, "Failed to execute query cache lookup", loadErr)
 			return baseFn(args)
 		}
 
 		if val, present := cached.Get(); present {
-			if outs, matched := buildReturnValues(ft, primaryOutType, val, hasErrOut); matched {
+			if outs, matched := buildReturnValues(ft, primaryOutType, val, hasErrOut, useWireEncoding); matched {
 				return outs
 			}
 		}
@@ -334,36 +352,39 @@ func encodeQueryResult(primaryType reflect.Type, primaryVal reflect.Value) (stri
 	return queryWireValPfx + string(raw), nil
 }
 
-func decodeQueryResult(primaryType reflect.Type, val any) (reflect.Value, bool) {
+//nolint:revive // flag-parameter: useWireEncoding distinguishes L2 wire payloads from raw lossless L1 values
+func decodeQueryResult(primaryType reflect.Type, val any, useWireEncoding bool) (reflect.Value, bool) {
 	if _, isNil := val.(queryNilSentinel); isNil {
 		return reflect.Zero(primaryType), true
 	}
-	if s, ok := val.(string); ok {
-		if s == queryWireNil {
-			return reflect.Zero(primaryType), true
-		}
-		if payload, isOpt := strings.CutPrefix(s, queryWireOptPfx); isOpt {
-			elemType, ok := optionalElemType(primaryType)
-			if !ok {
-				return reflect.Value{}, false
+	if useWireEncoding {
+		if s, ok := val.(string); ok {
+			if s == queryWireNil {
+				return reflect.Zero(primaryType), true
 			}
-			dst := reflect.New(elemType)
-			if err := json.Unmarshal([]byte(payload), dst.Interface()); err != nil {
-				return reflect.Value{}, false
+			if payload, isOpt := strings.CutPrefix(s, queryWireOptPfx); isOpt {
+				elemType, ok := optionalElemType(primaryType)
+				if !ok {
+					return reflect.Value{}, false
+				}
+				dst := reflect.New(elemType)
+				if err := json.Unmarshal([]byte(payload), dst.Interface()); err != nil {
+					return reflect.Value{}, false
+				}
+				optPtr := reflect.New(primaryType)
+				res := optPtr.MethodByName(methodSetAnyValue).Call([]reflect.Value{dst.Elem()})
+				if !res[0].IsNil() {
+					return reflect.Value{}, false
+				}
+				return optPtr.Elem(), true
 			}
-			optPtr := reflect.New(primaryType)
-			res := optPtr.MethodByName(methodSetAnyValue).Call([]reflect.Value{dst.Elem()})
-			if !res[0].IsNil() {
-				return reflect.Value{}, false
+			if payload, isVal := strings.CutPrefix(s, queryWireValPfx); isVal {
+				dst := reflect.New(primaryType)
+				if err := json.Unmarshal([]byte(payload), dst.Interface()); err != nil {
+					return reflect.Value{}, false
+				}
+				return dst.Elem(), true
 			}
-			return optPtr.Elem(), true
-		}
-		if payload, isVal := strings.CutPrefix(s, queryWireValPfx); isVal {
-			dst := reflect.New(primaryType)
-			if err := json.Unmarshal([]byte(payload), dst.Interface()); err != nil {
-				return reflect.Value{}, false
-			}
-			return dst.Elem(), true
 		}
 	}
 	rv := reflect.ValueOf(val)
@@ -373,9 +394,9 @@ func decodeQueryResult(primaryType reflect.Type, val any) (reflect.Value, bool) 
 	return reflect.Value{}, false
 }
 
-//nolint:revive // flag-parameter: hasErrOut selects 1-return vs 2-return reflection tuple shape
-func buildReturnValues(ft, primaryType reflect.Type, val any, hasErrOut bool) ([]reflect.Value, bool) {
-	decoded, ok := decodeQueryResult(primaryType, val)
+//nolint:revive // flag-parameter: hasErrOut and useWireEncoding select tuple shape and L1 vs L2 decoding
+func buildReturnValues(ft, primaryType reflect.Type, val any, hasErrOut, useWireEncoding bool) ([]reflect.Value, bool) {
+	decoded, ok := decodeQueryResult(primaryType, val, useWireEncoding)
 	if !ok {
 		return nil, false
 	}

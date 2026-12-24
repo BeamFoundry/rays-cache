@@ -4,6 +4,7 @@ import (
 	"context"
 	"math/rand/v2"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,6 +61,7 @@ type TieredCache[K comparable, V any] struct {
 	janitorDone     chan struct{}
 	genFetchedAt    time.Time
 	name            string
+	escapedName     string
 	instanceID      string
 	keyPrefix       string
 	listeners       []CacheEventListener
@@ -69,6 +71,7 @@ type TieredCache[K comparable, V any] struct {
 	clearFence      atomic.Uint64
 	gen             uint64
 	genEpoch        uint64
+	clearMu         sync.Mutex
 	genMu           sync.RWMutex
 	closeOnce       sync.Once
 	closed          atomic.Bool
@@ -138,6 +141,7 @@ func NewCache[K comparable, V any](name string, opts ...CacheOption[K, V]) (Cach
 		invalidationBus: o.InvalidationBus,
 		logger:          o.Logger,
 		name:            name,
+		escapedName:     escapeL2Segment(name),
 		instanceID:      o.InstanceID,
 		keyPrefix:       prefix,
 		listeners:       append([]CacheEventListener(nil), o.Listeners...),
@@ -337,8 +341,12 @@ func (c *TieredCache[K, V]) Clear(ctx context.Context) Error {
 		}
 	}
 	if c.l2 != nil {
+		// Serialize concurrent Clear generation bumps so an older bump response
+		// cannot overwrite a newer generation installed by another Clear.
+		c.clearMu.Lock()
 		gen, err := c.l2.BumpGeneration(ctx, c.genKey())
 		if err != nil {
+			c.clearMu.Unlock()
 			if handleErr := c.handleL2Error(ctx, "", err); handleErr != nil {
 				return handleErr
 			}
@@ -348,6 +356,7 @@ func (c *TieredCache[K, V]) Clear(ctx context.Context) Error {
 			c.gen = gen
 			c.genFetchedAt = c.clock.Now()
 			c.genMu.Unlock()
+			c.clearMu.Unlock()
 			// Fence and clear L1 again after L2 generation bump so readers that
 			// fetched from the previous L2 generation cannot backfill stale data.
 			c.bumpClearFence()
@@ -580,21 +589,30 @@ func (c *TieredCache[K, V]) ApplyRemoteInvalidation(ctx context.Context, event *
 
 	switch event.Action {
 	case InvalidationActions.CLEAR:
+		// Retire cached L2 generation BEFORE advancing the fence and clearing L1 so
+		// no concurrent reader can capture the new fence with the old generation, and
+		// local state is invalidated even if the write-behind wait is canceled.
+		c.genMu.Lock()
+		c.genEpoch++
+		c.genFetchedAt = time.Time{}
+		c.genMu.Unlock()
 		c.bumpClearFence()
 		c.l1.clear()
 		if c.wb != nil {
 			if err := c.wb.CancelAll(ctx); err != nil {
 				return err
 			}
+			c.bumpClearFence()
+			c.l1.clear()
 		}
-		c.genMu.Lock()
-		c.genEpoch++
-		c.genFetchedAt = time.Time{}
-		c.genMu.Unlock()
 		c.stats.clears.Add(1)
 		c.emitClear(ctx, CacheTiers.L1, event.Reason)
 	case InvalidationActions.DELETE:
+		// Invalidate local L1 entries BEFORE any cancellable write-behind wait.
 		c.bumpKeyFence(event.Keys...)
+		for _, ek := range event.Keys {
+			c.l1.deleteByEncoded(ek)
+		}
 		// Only cancel local write-behind on explicit DELETE events; L1-only EVICTION/EXPIRED
 		// and peer WRITE notifications must not discard local L2 writes.
 		if c.wb != nil && event.Reason == InvalidationReasons.DELETE {
@@ -603,7 +621,6 @@ func (c *TieredCache[K, V]) ApplyRemoteInvalidation(ctx context.Context, event *
 			}
 		}
 		for _, ek := range event.Keys {
-			c.l1.deleteByEncoded(ek)
 			c.stats.deletes.Add(1)
 			c.emitDelete(ctx, ek, CacheTiers.L1, event.Reason)
 		}
@@ -857,7 +874,9 @@ func (c *TieredCache[K, V]) finishDelete(ctx context.Context, encodedKeys []stri
 		}
 	}
 	if c.l2 != nil {
-		gen, err := c.currentGeneration(ctx)
+		// Fetch the current L2 generation directly (bypassing GenRefreshTTL) so Delete
+		// targets the latest namespace even if a peer recently ran Clear + Set.
+		gen, err := c.fetchAndInstallGeneration(ctx)
 		if err != nil {
 			if handleErr := c.handleL2Error(ctx, "", err); handleErr != nil {
 				return handleErr
@@ -1056,23 +1075,36 @@ func (c *TieredCache[K, V]) decodeL2Envelope(data []byte) (val V, negative bool,
 	}
 }
 
+var l2SegmentEscaper = strings.NewReplacer("%", "%25", ":", "%3A")
+
+func escapeL2Segment(s string) string {
+	return l2SegmentEscaper.Replace(s)
+}
+
 func (c *TieredCache[K, V]) genKey() string {
-	return c.keyPrefix + ":" + c.name + genSuffix
+	return c.keyPrefix + ":" + c.escapedName + genSuffix
 }
 
 func (c *TieredCache[K, V]) formatL2Key(gen uint64, encodedKey string) string {
-	return c.keyPrefix + ":" + c.name + ":g" + strconv.FormatUint(gen, 10) + ":" + encodedKey
+	return c.keyPrefix + ":" + c.escapedName + ":g" + strconv.FormatUint(gen, 10) + ":" + encodedKey
 }
 
 func (c *TieredCache[K, V]) currentGeneration(ctx context.Context) (uint64, Error) {
+	now := c.clock.Now()
+	c.genMu.RLock()
+	if !c.genFetchedAt.IsZero() && c.cfg.L2.GenRefreshTTL > 0 && now.Sub(c.genFetchedAt) < c.cfg.L2.GenRefreshTTL {
+		g := c.gen
+		c.genMu.RUnlock()
+		return g, nil
+	}
+	c.genMu.RUnlock()
+	return c.fetchAndInstallGeneration(ctx)
+}
+
+func (c *TieredCache[K, V]) fetchAndInstallGeneration(ctx context.Context) (uint64, Error) {
 	for {
 		now := c.clock.Now()
 		c.genMu.RLock()
-		if !c.genFetchedAt.IsZero() && c.cfg.L2.GenRefreshTTL > 0 && now.Sub(c.genFetchedAt) < c.cfg.L2.GenRefreshTTL {
-			g := c.gen
-			c.genMu.RUnlock()
-			return g, nil
-		}
 		epoch := c.genEpoch
 		c.genMu.RUnlock()
 

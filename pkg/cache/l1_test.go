@@ -928,6 +928,37 @@ var _ = Describe("Cache Internal Edge Cases (100% Statement Coverage)", func() {
 		Expect(peerA.Close()).NotTo(HaveOccurred())
 		Expect(peerB.Close()).NotTo(HaveOccurred())
 
+		// L2 key prefix + name delimiter aliasing prevention: ("a:b", "c") != ("a", "b:c")
+		aliasA, err := NewCache[string, string]("c", WithKeyPrefix[string, string]("a:b"))
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { Expect(aliasA.Close()).NotTo(HaveOccurred()) }()
+		aliasB, err := NewCache[string, string]("b:c", WithKeyPrefix[string, string]("a"))
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { Expect(aliasB.Close()).NotTo(HaveOccurred()) }()
+		Expect(aliasA.(*TieredCache[string, string]).genKey()).NotTo(Equal(aliasB.(*TieredCache[string, string]).genKey()))
+		Expect(aliasA.(*TieredCache[string, string]).formatL2Key(0, "k")).NotTo(Equal(aliasB.(*TieredCache[string, string]).formatL2Key(0, "k")))
+
+		// Delete refreshes L2 generation directly even when local GenRefreshTTL has not expired
+		sharedL2 := cachetesting.NewFakeL2Store("del-gen", clk)
+		delCfg := DefaultCacheConfig()
+		delCfg.JanitorInterval = 0
+		delCfg.L2.GenRefreshTTL = time.Hour
+		nodeA, err := NewCache[string, string]("shared", WithConfig[string, string](delCfg), WithL2Store[string, string](sharedL2), WithClock[string, string](clk))
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { Expect(nodeA.Close()).NotTo(HaveOccurred()) }()
+		nodeB, err := NewCache[string, string]("shared", WithConfig[string, string](delCfg), WithL2Store[string, string](sharedL2), WithClock[string, string](clk))
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { Expect(nodeB.Close()).NotTo(HaveOccurred()) }()
+
+		Expect(nodeA.Set(ctx, "k", "v1")).NotTo(HaveOccurred()) // caches gen=0 on nodeA
+		Expect(nodeB.Clear(ctx)).NotTo(HaveOccurred())          // bumps L2 gen to 1
+		Expect(nodeB.Set(ctx, "k", "v2")).NotTo(HaveOccurred()) // writes g1:k
+		Expect(nodeA.Delete(ctx, "k")).NotTo(HaveOccurred())    // refreshes gen to 1 and deletes g1:k!
+		nodeB.(*TieredCache[string, string]).l1.delete("k", "k")
+		optAfterFreshDel, err := nodeB.Get(ctx, "k")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optAfterFreshDel.IsEmpty()).To(BeTrue())
+
 		// Exercise negative SetMany / Set with write-behind and clone error after flights.Do
 		negL2 := cachetesting.NewFakeL2Store("neg-wb", clk)
 		negCfg := DefaultCacheConfig()

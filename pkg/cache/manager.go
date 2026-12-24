@@ -237,9 +237,6 @@ func (m *DefaultCacheManager) ApplyRemoteInvalidation(ctx context.Context, event
 	if event == nil || (event.InstanceID != "" && event.InstanceID == m.instanceID) {
 		return nil
 	}
-	if event.KeyPrefix != "" && event.KeyPrefix != m.keyPrefix {
-		return nil
-	}
 	if event.CacheName != "" {
 		if c, ok := m.Lookup(event.CacheName).Get(); ok {
 			return c.ApplyRemoteInvalidation(ctx, event)
