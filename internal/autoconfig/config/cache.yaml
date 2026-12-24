@@ -1,0 +1,38 @@
+rays:
+  cache:
+    enabled: true
+    instanceId: ""
+    keyPrefix: "rays:cache"
+    defaults:
+      policy: SIEVE
+      customPolicy: ""
+      maxEntries: 10000
+      maxCost: 0
+      shards: 1
+      ttl: 5m
+      tti: 0s
+      ttlJitter: 0.0
+      janitorInterval: 1m
+      cloneMode: NONE
+      codec: JSON
+      compression: NONE
+      writeMode: WRITE_THROUGH
+      failMode: FAIL_OPEN
+      negativeCache:
+        enabled: false
+        ttl: 30s
+      l2:
+        provider: ""
+        ttl: 15m
+        genRefreshTtl: 2s
+      writeBehind:
+        bufferSize: 1024
+        batchSize: 64
+        flushInterval: 100ms
+      invalidation:
+        propagateWrites: true
+        propagateDeletes: true
+        propagateClears: true
+        propagateEvictions: false
+        propagateExpirations: false
+    caches: {}

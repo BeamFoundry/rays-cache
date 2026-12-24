@@ -1,0 +1,9 @@
+baseURL = 'https://rays.bfdy.dev/rays-cache/'
+locale = 'en-us'
+title = 'BeamFoundry Rays Cache'
+theme = 'github.com/alex-shpak/hugo-book'
+
+[params]
+  BookLogo = ''
+  BookSection = 'docs'
+  BookTheme = 'auto'

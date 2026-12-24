@@ -1,0 +1,349 @@
+package repo
+
+import (
+	"context"
+	"reflect"
+	"strings"
+	"sync"
+
+	"github.com/BeamFoundry/rays-cache/pkg/cache"
+	. "github.com/BeamFoundry/rays-cache/pkg/core"
+	. "github.com/BeamFoundry/rays/pkg/core"
+	. "github.com/BeamFoundry/rays/pkg/lang"
+)
+
+// IDExtractor extracts the primary key K from an entity pointer *T.
+type IDExtractor[T any, K comparable] func(entity *T) (K, bool)
+
+// RepositoryCache coordinates entity-by-ID caching, derived query caching, write-triggered region
+// invalidation, and Rays transaction awareness for any [T, K] repository (such as rays-orm or rays-data-mongo).
+type RepositoryCache[T any, K comparable] struct {
+	manager      CacheManager
+	txManager    TransactionManager
+	txProvider   *CacheTransactionProvider
+	entityCache  Cache[K, *T]
+	queryCaches  map[string]Cache[string, any]
+	idExtractor  IDExtractor[T, K]
+	meta         RepoMetadata
+	queryCacheMu sync.RWMutex
+}
+
+// NewRepositoryCache inspects parentType for the embedded [Cacheable] marker and, when enabled,
+// initializes the entity and default query caches via manager.
+// Returns (nil, nil) if manager is nil or parentType does not embed [Cacheable].
+func NewRepositoryCache[T any, K comparable](
+	parentType reflect.Type,
+	manager CacheManager,
+	txManager TransactionManager,
+	idExtractor IDExtractor[T, K],
+) (*RepositoryCache[T, K], Error) {
+	if manager == nil {
+		//nolint:nilnil // Caching is intentionally optional when no CacheManager is provided
+		return nil, nil
+	}
+	defaultName := defaultRepoCacheName[T]()
+	meta, err := ParseRepoMetadata(parentType, defaultName)
+	if err != nil {
+		return nil, err
+	}
+	if !meta.Enabled {
+		//nolint:nilnil // Repository does not embed Cacheable; nil RepositoryCache signals uncached repository
+		return nil, nil
+	}
+
+	entityBase := manager.ConfigFor(meta.Name)
+	entityCfg := buildEntityConfig(&entityBase, &meta)
+	entityOpts := []CacheOption[K, *T]{WithConfig[K, *T](entityCfg)}
+	if meta.L1Only {
+		entityOpts = append(entityOpts, WithDisableL2[K, *T]())
+	}
+	entityCache, err := cache.GetCache[K, *T](manager, meta.Name, entityOpts...)
+	if err != nil {
+		return nil, err
+	}
+
+	queryBase := manager.ConfigFor(meta.QueryRegion)
+	queryCfg := buildQueryConfig(&queryBase, &meta, &FieldCacheMetadata{})
+	queryOpts := []CacheOption[string, any]{WithConfig[string, any](queryCfg)}
+	if meta.L1Only {
+		queryOpts = append(queryOpts, WithDisableL2[string, any]())
+	}
+	defaultQueryCache, err := cache.GetCache[string, any](manager, meta.QueryRegion, queryOpts...)
+	if err != nil {
+		return nil, err
+	}
+
+	rc := &RepositoryCache[T, K]{
+		manager:     manager,
+		txManager:   txManager,
+		txProvider:  NewCacheTransactionProvider(txManager),
+		entityCache: entityCache,
+		queryCaches: map[string]Cache[string, any]{
+			meta.QueryRegion: defaultQueryCache,
+		},
+		idExtractor: idExtractor,
+		meta:        meta,
+	}
+	return rc, nil
+}
+
+// Metadata returns the parsed [RepoMetadata] for this repository.
+func (r *RepositoryCache[T, K]) Metadata() RepoMetadata {
+	return r.meta
+}
+
+// EntityCache returns the underlying typed entity cache keyed by K.
+func (r *RepositoryCache[T, K]) EntityCache() Cache[K, *T] {
+	return r.entityCache
+}
+
+// FindById looks up id in the entity cache (bypassing during active transactions) and loads via loader on miss.
+func (r *RepositoryCache[T, K]) FindById(id K, loader func() Optional[*T]) Optional[*T] {
+	if r.txProvider.ShouldBypassRead(r.meta.TxAware) {
+		return loader()
+	}
+	ctx := r.currentContext()
+	val, err := r.entityCache.GetOrLoad(ctx, id, func(_ context.Context) (Optional[*T], Error) {
+		return loader(), nil
+	})
+	if err != nil {
+		return loader()
+	}
+	return val
+}
+
+// ExistsById checks the entity cache first (bypassing during active transactions) before delegating to loader.
+func (r *RepositoryCache[T, K]) ExistsById(id K, loader func() (bool, Error)) (bool, Error) {
+	if r.txProvider.ShouldBypassRead(r.meta.TxAware) {
+		return loader()
+	}
+	ctx := r.currentContext()
+	if opt, err := r.entityCache.Get(ctx, id); err == nil && opt.IsPresent() {
+		return true, nil
+	}
+	return loader()
+}
+
+// Save invokes saveFn and then updates the entity cache and clears linked query caches
+// (immediately or on transaction commit when TxAware is enabled).
+func (r *RepositoryCache[T, K]) Save(object *T, saveFn func(*T) (*T, Error)) (*T, Error) {
+	saved, err := saveFn(object)
+	if err != nil {
+		return nil, err
+	}
+	ctx := r.currentContext()
+	if cacheErr := r.txProvider.DeferOrRun(ctx, r.meta.TxAware, func(c context.Context) Error {
+		return r.afterSave(c, saved)
+	}); cacheErr != nil {
+		r.logCacheError(ctx, "Save cache synchronization failed", cacheErr)
+	}
+	return saved, nil
+}
+
+// SaveAll invokes saveFn and then updates the entity cache for all saved objects and clears linked query caches.
+func (r *RepositoryCache[T, K]) SaveAll(objects []*T, saveFn func([]*T) ([]*T, Error)) ([]*T, Error) {
+	saved, err := saveFn(objects)
+	if err != nil {
+		return nil, err
+	}
+	ctx := r.currentContext()
+	if cacheErr := r.txProvider.DeferOrRun(ctx, r.meta.TxAware, func(c context.Context) Error {
+		return r.afterSaveAll(c, saved)
+	}); cacheErr != nil {
+		r.logCacheError(ctx, "SaveAll cache synchronization failed", cacheErr)
+	}
+	return saved, nil
+}
+
+// Delete invokes deleteFn and then removes the entity from the entity cache and clears linked query caches.
+func (r *RepositoryCache[T, K]) Delete(object *T, deleteFn func(*T) Error) Error {
+	if err := deleteFn(object); err != nil {
+		return err
+	}
+	ctx := r.currentContext()
+	if cacheErr := r.txProvider.DeferOrRun(ctx, r.meta.TxAware, func(c context.Context) Error {
+		return r.afterDeleteObject(c, object)
+	}); cacheErr != nil {
+		r.logCacheError(ctx, "Delete cache invalidation failed", cacheErr)
+	}
+	return nil
+}
+
+// DeleteById invokes deleteFn and then evicts id from the entity cache and clears linked query caches.
+func (r *RepositoryCache[T, K]) DeleteById(id K, deleteFn func(K) Error) Error {
+	if err := deleteFn(id); err != nil {
+		return err
+	}
+	ctx := r.currentContext()
+	if cacheErr := r.txProvider.DeferOrRun(ctx, r.meta.TxAware, func(c context.Context) Error {
+		if err := r.entityCache.Delete(c, id); err != nil {
+			return err
+		}
+		return r.InvalidateQueries(c)
+	}); cacheErr != nil {
+		r.logCacheError(ctx, "DeleteById cache invalidation failed", cacheErr)
+	}
+	return nil
+}
+
+// InvalidateQueries clears all query caches registered for this repository.
+func (r *RepositoryCache[T, K]) InvalidateQueries(ctx context.Context) Error {
+	r.queryCacheMu.RLock()
+	caches := make([]Cache[string, any], 0, len(r.queryCaches))
+	for _, qc := range r.queryCaches {
+		caches = append(caches, qc)
+	}
+	r.queryCacheMu.RUnlock()
+
+	var firstErr Error
+	for _, qc := range caches {
+		if err := qc.Clear(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// InvalidateAll clears both the entity cache and all linked query caches.
+func (r *RepositoryCache[T, K]) InvalidateAll(ctx context.Context) Error {
+	var firstErr Error
+	if err := r.entityCache.Clear(ctx); err != nil {
+		firstErr = err
+	}
+	if err := r.InvalidateQueries(ctx); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+func (r *RepositoryCache[T, K]) afterSave(ctx context.Context, saved *T) Error {
+	if saved != nil && r.idExtractor != nil {
+		if id, ok := r.idExtractor(saved); ok {
+			if err := r.entityCache.Set(ctx, id, saved); err != nil {
+				return err
+			}
+		}
+	}
+	return r.InvalidateQueries(ctx)
+}
+
+func (r *RepositoryCache[T, K]) afterSaveAll(ctx context.Context, saved []*T) Error {
+	if r.idExtractor != nil && len(saved) > 0 {
+		entries := make(map[K]*T, len(saved))
+		for _, obj := range saved {
+			if obj == nil {
+				continue
+			}
+			if id, ok := r.idExtractor(obj); ok {
+				entries[id] = obj
+			}
+		}
+		if len(entries) > 0 {
+			if err := r.entityCache.SetMany(ctx, entries); err != nil {
+				return err
+			}
+		}
+	}
+	return r.InvalidateQueries(ctx)
+}
+
+func (r *RepositoryCache[T, K]) afterDeleteObject(ctx context.Context, object *T) Error {
+	if object != nil && r.idExtractor != nil {
+		if id, ok := r.idExtractor(object); ok {
+			if err := r.entityCache.Delete(ctx, id); err != nil {
+				return err
+			}
+			return r.InvalidateQueries(ctx)
+		}
+	}
+	return r.InvalidateAll(ctx)
+}
+
+func (r *RepositoryCache[T, K]) queryCacheFor(fieldMeta *FieldCacheMetadata) (Cache[string, any], Error) {
+	targetName := r.meta.QueryRegion
+	if fieldMeta.Name != "" {
+		targetName = fieldMeta.Name
+	} else if fieldMeta.Region != "" {
+		targetName = fieldMeta.Region
+	}
+
+	r.queryCacheMu.Lock()
+	defer r.queryCacheMu.Unlock()
+	if existing, ok := r.queryCaches[targetName]; ok {
+		return existing, nil
+	}
+	base := r.manager.ConfigFor(targetName)
+	cfg := buildQueryConfig(&base, &r.meta, fieldMeta)
+	opts := []CacheOption[string, any]{WithConfig[string, any](cfg)}
+	if r.meta.L1Only || fieldMeta.L1Only {
+		opts = append(opts, WithDisableL2[string, any]())
+	}
+	qc, err := cache.GetCache[string, any](r.manager, targetName, opts...)
+	if err != nil {
+		return nil, err
+	}
+	r.queryCaches[targetName] = qc
+	return qc, nil
+}
+
+func (r *RepositoryCache[T, K]) currentContext() context.Context {
+	if r.txManager != nil {
+		if ctx := r.txManager.GetContext(); ctx != nil {
+			return ctx
+		}
+	}
+	return context.Background()
+}
+
+func (r *RepositoryCache[T, K]) logCacheError(ctx context.Context, msg string, err Error) {
+	if logger := r.manager.Logger(); logger != nil {
+		logger.WarnContext(ctx, msg, "repo", r.meta.Name, "error", err.Error())
+	}
+}
+
+func defaultRepoCacheName[T any]() string {
+	rt := reflect.TypeFor[T]()
+	for rt.Kind() == reflect.Pointer {
+		rt = rt.Elem()
+	}
+	if rt.Name() == "" {
+		return "entity"
+	}
+	return strings.ToLower(rt.Name())
+}
+
+func buildEntityConfig(base *CacheConfig, meta *RepoMetadata) CacheConfig {
+	cfg := *base
+	if meta.HasTTL {
+		cfg.TTL = meta.TTL
+	}
+	if meta.HasTTI {
+		cfg.TTI = meta.TTI
+	}
+	if meta.L2Provider != "" {
+		cfg.L2.Provider = meta.L2Provider
+	}
+	if meta.CacheNil {
+		cfg.NegativeCache.Enabled = true
+	}
+	if meta.HasClone {
+		cfg.CloneMode = meta.CloneMode
+	} else if cfg.CloneMode == CloneModes.NONE {
+		cfg.CloneMode = CloneModes.AUTO
+	}
+	return cfg
+}
+
+func buildQueryConfig(base *CacheConfig, meta *RepoMetadata, fieldMeta *FieldCacheMetadata) CacheConfig {
+	cfg := buildEntityConfig(base, meta)
+	if fieldMeta.HasTTL {
+		cfg.TTL = fieldMeta.TTL
+	}
+	if fieldMeta.HasTTI {
+		cfg.TTI = fieldMeta.TTI
+	}
+	if fieldMeta.HasCacheNil {
+		cfg.NegativeCache.Enabled = fieldMeta.CacheNil
+	}
+	return cfg
+}
