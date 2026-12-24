@@ -59,8 +59,8 @@ Disables caching for this field; calls always execute directly against the datab
 ### `@:"CacheEvict{...}"`
 Turns the method into an eviction trigger (runs the underlying function first, then evicts if no error was returned):
 - `key=<targetFieldKey>` — evicts the specific entry matching the target query key + call arguments (covering both standard and `.l1` query regions)
-- `region=<name>` — target query region
-- `all=true` (or bare `all`) — clears the target query region (or the entire repository entity + query caches when no explicit region is set)
+- `region=<name>` — target query region for key-targeted eviction (ignored when `all=true`)
+- `all=true` (or bare `all`) — always invokes `InvalidateAll`, clearing the entity cache and every linked query cache (even if `region` is also specified)
 - `bypassTx=true|false` — execute eviction immediately even during an active transaction
 
 > Syntax errors such as unclosed braces (`@:"Cache{ttl=2m"`) or unknown options fail fast at initialization with `CacheTagError`.
@@ -97,7 +97,10 @@ rc, err := repo.NewRepositoryCache[User, int64](
 ### Wrapping Derived Query Functions
 
 ```go
-wrappedFn := rc.WrapQueryFunc(field.Name, fieldMeta, generatedBaseFn)
+wrappedFn, err := rc.WrapQueryFunc(&field, generatedBaseFn)
+if err != nil {
+    return err
+}
 ```
 
 Built-in safety rules in `WrapQueryFunc`:
@@ -110,7 +113,7 @@ Built-in safety rules in `WrapQueryFunc`:
 When `TxAware:"true"` (the default) and a Rays `TransactionManager` is active on the current goroutine:
 1. **Reads (`FindById`, `ExistsById`, cached queries)** bypass the cache and hit the database directly so transactional isolation (read-your-own-writes, snapshot isolation) is preserved.
 2. **Writes & Evictions (`Save`, `SaveAll`, `Delete`, `DeleteById`, `@:"CacheEvict"`)** capture immutable snapshots/IDs and enlist `CacheTransactionProvider` into `TransactionManager`:
-   - On **Commit**: queued cache updates and query invalidations execute. If a post-commit cache operation fails, the error is logged via the error handler without turning an already-committed database transaction into a commit error.
+   - On **Commit**: queued cache updates and query invalidations execute. If a post-commit cache operation fails, `Commit()` still returns `nil` (so an already-committed database transaction is never turned into a commit error), records the error on the provider, and logs it via the installed repository error handler when the `CacheManager` has a logger configured (without a logger, the failure is not logged).
    - On **Rollback**: all queued cache operations are discarded so rolled-back mutations never pollute the cache.
 
 > **Roadmap Note:** Once `TransactionManager.AfterCommit` is added to `github.com/BeamFoundry/rays`, `CacheTransactionProvider` will migrate deferred publication to `AfterCommit` so multi-provider transactions publish cache updates strictly after every backing database provider has committed.

@@ -147,7 +147,7 @@ defer c.Close()
 | **W-TinyLFU** | `W_TINYLFU`, `W-TINYLFU` | 1% Window LRU + 4-bit Count-Min Sketch + Doorkeeper + SLRU Main |
 | **LRU** | `LRU` | Least Recently Used |
 | **MRU** | `MRU` | Most Recently Used |
-| **TLRU** | `TLRU` | Time-Aware LRU (prioritizes earliest expiration before recency) |
+| **TLRU** | `TLRU` | Time-Aware LRU (evicts already-expired entries first, otherwise LRU) |
 | **FIFO** | `FIFO` | First-In First-Out |
 | **LIFO** | `LIFO` | Last-In First-Out |
 | **Random** | `RANDOM` | Uniform random victim selection |

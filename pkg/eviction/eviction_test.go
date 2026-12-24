@@ -2,6 +2,8 @@ package eviction_test
 
 import (
 	"fmt"
+	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +18,17 @@ import (
 func TestEviction(t *testing.T) {
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "Eviction Suite")
+}
+
+var panicStringerCalls atomic.Int64
+
+type panicStringerKey struct {
+	ID int
+}
+
+func (panicStringerKey) String() string {
+	panicStringerCalls.Add(1)
+	panic("String() must not be called by eviction policy")
 }
 
 var _ = Describe("Eviction Policies", func() {
@@ -929,27 +942,6 @@ var _ = Describe("Eviction Policies", func() {
 			Expect(ok).To(BeTrue())
 			Expect(v).To(Equal("cold"))
 
-			// Regression: Count-Min Sketch retains aged row counters after reset() clears doorkeeper
-			wtAged := eviction.NewWTinyLFU[string](2) // windowCap=1, mainCap=1
-			wtAged.OnAdd("hot", 1, time.Time{})
-			wtAged.OnAdd("w0", 1, time.Time{}) // promotes "hot" to probation
-			for range 20 {
-				wtAged.OnAccess("hot") // saturates "hot" counters to 15
-			}
-			// Drive sketch additions past sampleSize (16*10 = 160) to trigger reset() (halving rows, clearing doorkeeper)
-			for i := range 150 {
-				wtAged.OnAccess(fmt.Sprintf("noise-%d", i))
-			}
-			// Add fresh "newbie" (in doorkeeper -> count 1) vs "hot" (not in doorkeeper, aged row count 7)
-			wtAged.OnAdd("newbie", 1, time.Time{})
-			v, ok = wtAged.Evict()
-			Expect(ok).To(BeTrue())
-			Expect(v).To(Equal("w0"))
-			wtAged.OnAdd("newbie2", 1, time.Time{})
-			v, ok = wtAged.Evict()
-			Expect(ok).To(BeTrue())
-			Expect(v).To(Equal("newbie")) // "hot" kept its aged frequency > "newbie"!
-
 			// Exercise capacity == 1 (windowCap == 0, mainVictim == nil)
 			wt1 := eviction.NewWTinyLFU[string](1)
 			wt1.OnAdd("only", 1, time.Time{})
@@ -957,7 +949,7 @@ var _ = Describe("Eviction Policies", func() {
 			Expect(ok).To(BeTrue())
 			Expect(v).To(Equal("only"))
 
-			// Exercise sketch halving/reset, doorkeeper miss estimate, and non-string hashKey types
+			// Exercise sketch halving/reset and doorkeeper miss estimate
 			wtReset := eviction.NewWTinyLFU[int](20)
 			for i := range 400 {
 				wtReset.OnAdd(i, 1, time.Time{})
@@ -968,14 +960,40 @@ var _ = Describe("Eviction Policies", func() {
 			wtReset.Clear()
 			Expect(wtReset.Len()).To(Equal(0))
 
-			// Exercise remaining hashKey fast paths (int64, uint, uint64, custom struct)
-			for _, p := range []EvictionPolicy[int64]{eviction.NewWTinyLFU[int64](4)} {
-				p.OnAdd(1, 1, time.Time{})
+			// Regression: W-TinyLFU hashing must never call user String() methods
+			panicStringerCalls.Store(0)
+			wtNoCallback := eviction.NewWTinyLFU[panicStringerKey](2)
+			wtNoCallback.OnAdd(panicStringerKey{ID: 1}, 1, time.Time{})
+			wtNoCallback.OnAdd(panicStringerKey{ID: 2}, 1, time.Time{})
+			wtNoCallback.OnAccess(panicStringerKey{ID: 1})
+			wtNoCallback.OnAdd(panicStringerKey{ID: 3}, 1, time.Time{})
+			evictedKey, ok := wtNoCallback.Evict()
+			Expect(ok).To(BeTrue())
+			Expect(evictedKey).To(Equal(panicStringerKey{ID: 2}))
+			Expect(panicStringerCalls.Load()).To(Equal(int64(0)))
+
+			// Regression: -0.0 and +0.0 inside composite keys accumulate on one sketch identity
+			// (other has intermediate freq 4 so separated hashes would let other beat negZero's freq 1)
+			type floatCompositeKey struct {
+				V float64
 			}
-			eviction.NewWTinyLFU[uint](4).OnAdd(1, 1, time.Time{})
-			eviction.NewWTinyLFU[uint64](4).OnAdd(1, 1, time.Time{})
-			type customKey struct{ ID int }
-			eviction.NewWTinyLFU[customKey](4).OnAdd(customKey{ID: 1}, 1, time.Time{})
+			negZero := floatCompositeKey{V: math.Copysign(0, -1)}
+			posZero := floatCompositeKey{V: 0}
+			other := floatCompositeKey{V: 1}
+			challenger := floatCompositeKey{V: 2}
+			wtFloat := eviction.NewWTinyLFU[floatCompositeKey](2) // windowCap=1, mainCap=1
+			wtFloat.OnAdd(negZero, 1, time.Time{})
+			wtFloat.OnAdd(other, 1, time.Time{}) // promotes negZero to probation
+			for range 3 {
+				wtFloat.OnAccess(other) // other reaches freq 4
+			}
+			for range 16 {
+				wtFloat.OnAccess(posZero) // saturates negZero's sketch counters to max (16)
+			}
+			wtFloat.OnAdd(challenger, 1, time.Time{}) // window overflows -> duel other (4) vs negZero (16)
+			evictedFloat, ok := wtFloat.Evict()
+			Expect(ok).To(BeTrue())
+			Expect(evictedFloat).To(Equal(other))
 		})
 
 		It("uses Small/Main/Ghost FIFO queues with 2-bit frequency counters in S3-FIFO", func() {

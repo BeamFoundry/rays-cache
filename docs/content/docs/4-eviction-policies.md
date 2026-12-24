@@ -16,7 +16,7 @@ Rays Cache ships with **17 built-in L1 eviction policies** in `github.com/BeamFo
 | **W-TinyLFU** | `EvictionPolicies.W_TINYLFU` | `W_TINYLFU`, `W-TINYLFU` | O(1) + 4-row sketch | Skewed Zipfian workloads needing frequency admission filtering + recency window |
 | **LRU** | `EvictionPolicies.LRU` | `LRU` | O(1) list move | Classic temporal-locality workloads |
 | **MRU** | `EvictionPolicies.MRU` | `MRU` | O(1) list move | Cyclic scans larger than cache capacity |
-| **TLRU** | `EvictionPolicies.TLRU` | `TLRU` | O(1) | Short-lived entries where earliest-expiring items should be evicted first |
+| **TLRU** | `EvictionPolicies.TLRU` | `TLRU` | O(1) | Evicting already-expired entries first, falling back to LRU when none have expired yet |
 | **FIFO** | `EvictionPolicies.FIFO` | `FIFO` | O(1) no-op | Ultra-simple queue semantics; zero hit overhead |
 | **LIFO** | `EvictionPolicies.LIFO` | `LIFO` | O(1) no-op | Stack-like temporary buffers |
 | **Random** | `EvictionPolicies.RANDOM` | `RANDOM` | O(1) no-op | Uniform random access patterns where metadata overhead provides no gain |
@@ -104,4 +104,4 @@ rays:
         customPolicy: MY_POLICY
 ```
 
-> Note: When a cache uses `shards > 1`, each shard constructs its own independent policy instance via the registered factory or built-in constructor. Passing a single stateful `WithEvictionPolicy` instance works best with `shards: 1`.
+> Note: Passing a stateful `WithEvictionPolicy` instance forces `shards` to `1` even if a higher shard count is configured, because a single policy instance cannot be shared safely across independent shards. Register a factory via `eviction.RegisterCustomPolicy` and select it with `customPolicy` when you need multiple shards with independent policy instances.

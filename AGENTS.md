@@ -104,7 +104,7 @@ rays:
 ### `TieredCache[K, V]` Guarantees
 - **Sharded L1**: Each shard enforces its share of `MaxEntries` and `MaxCost` without exceeding aggregate budgets (`sum(shardLimits) <= MaxEntries/MaxCost`), uses overflow-safe cost accounting, and caps TTI sliding expiry at the absolute TTL deadline.
 - **Singleflight (`GetOrLoad`)**: Coalesces concurrent misses per key, double-checks L1 inside the flight, clones caller results independently *after* the flight returns, and fences commits against concurrent `Delete`/`Clear` via per-key & namespace revisions so stale loads cannot repopulate invalidated entries.
-- **L2 Generation-Based `Clear()`**: `Clear` bumps an L2 generation counter (serialized via a context-cancellable gate) and updates local generation monotonically so stale fetches or concurrent clears cannot revert the namespace. `Delete` refreshes generation before deleting from L2.
+- **L2 Generation-Based `Clear()`**: `Clear` bumps an L2 generation counter (serialized via a context-cancellable gate) and updates local generation monotonically so stale fetches or concurrent clears cannot revert the namespace. Under `FAIL_OPEN`, if `BumpGeneration` fails, the remote generation state is unknown (it may or may not have advanced on L2); `Clear` records the L2 error and returns `nil` without advancing the local generation (use `FAIL_CLOSED` when remote invalidation failures must error). `Delete` refreshes generation before deleting from L2.
 - **Write Modes**:
   - `WRITE_THROUGH`: writes L1 + L2 synchronously.
   - `WRITE_AROUND`: writes L2 synchronously and evicts L1 (next read backfills from L2).
@@ -115,7 +115,7 @@ rays:
   - `DEEP_COPY`: always deep-copies (or calls custom `Copier[V]`).
   - `CODEC`: round-trips through the configured `Codec`.
 - **Key Encoding (`pkg/core/key_encoder.go`)**:
-  - `DefaultKeyEncoder[K]`: includes runtime type identity, normalizes `-0.0` to `+0.0` (matching Go map equality), detects typed-nils before interface dispatch, rejects pointer-bearing keys (unless custom `KeyEncoder` is supplied), detects cycles, and enforces a cumulative expansion budget.
+  - `DefaultKeyEncoder[K]`: encodes concrete primitive keys compactly (so e.g. `int(1)` and `string("1")` both encode to `"1"` if separate caches share the same name/prefix in L2); includes runtime type identity for interface-typed keys, named primitives, and composite structs; normalizes `-0.0` to `+0.0` (matching Go map equality), detects typed-nils before interface dispatch, rejects pointer-bearing keys (unless custom `KeyEncoder` is supplied), detects cycles, and enforces a cumulative expansion budget.
   - `EncodeArgsKey`: preserves distinct `-0.0` vs `+0.0`, traverses pointer values safely with cycle & budget guards, and deterministically sorts map entries.
 
 ---

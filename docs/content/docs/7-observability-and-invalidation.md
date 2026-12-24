@@ -111,7 +111,7 @@ When multiple application instances each maintain a local L1 cache in front of a
    ```yaml
    rays:
      cache:
-       instanceId: "pod-web-1"
+       instanceId: "pod-web-1" # Must be distinct per instance (or omit to auto-generate a unique UUID)
        defaults:
          invalidation:
            propagateWrites: true

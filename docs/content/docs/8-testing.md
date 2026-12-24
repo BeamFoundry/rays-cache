@@ -14,7 +14,7 @@ weight: 8
 | `FakeClock` | `Clock` | Deterministic time control (`Advance(d)`, `Set(t)`) for testing TTL, TTI, jitter, and janitor sweeps |
 | `FakeL2Store` | `L2Store` | In-memory L2 store with deterministic TTL expiration, call counters, and error injection (`SetGetError`, `SetSetError`, `SetDeleteError`, `SetGenError`, `SetCloseError`, `SetReportTTL`) |
 | `RecordingInvalidationBus` | `InvalidationBus` | Records all published `InvalidationEvent`s and optionally fans them out synchronously to all subscribed peer managers (`NewRecordingInvalidationBus(fanout bool)`) |
-| `RecordingEventListener` | `CacheEventListener` | Records every `CacheEvent` (`Hits`, `Misses`, `Sets`, `Evictions`, `Deletes`, `Clears`, `L2Errors`) for assertions |
+| `RecordingEventListener` | `CacheEventListener` | Records every `CacheEvent` (`Hits`, `Misses`, `Sets`, `Evicts`, `Deletes`, `Clears`, `L2Errors`) for assertions |
 
 ## Example: Deterministic TTL & L2 Failover Test
 
@@ -37,7 +37,7 @@ var _ = Describe("User Cache", func() {
     It("expires L1 entries deterministically and falls back to L2", func() {
         clk := cachetesting.NewFakeClock(time.Time{})
         l2 := cachetesting.NewFakeL2Store("fake:primary", clk)
-        listener := cachetesting.NewRecordingEventListener()
+        listener := &cachetesting.RecordingEventListener{}
 
         cfg := DefaultCacheConfig()
         cfg.TTL = 1 * time.Minute
@@ -62,8 +62,9 @@ var _ = Describe("User Cache", func() {
 
         opt, err := c.Get(ctx, "u1")
         Expect(err).NotTo(HaveOccurred())
-        Expect(opt.IsPresent()).To(BeTrue())
-        Expect(opt.MustGet()).To(Equal("Alice"))
+        val, ok := opt.Get()
+        Expect(ok).To(BeTrue())
+        Expect(val).To(Equal("Alice"))
         Expect(c.Stats().L2Hits).To(Equal(int64(1)))
 
         // Simulate an L2 outage under FAIL_OPEN
@@ -72,7 +73,7 @@ var _ = Describe("User Cache", func() {
         opt, err = c.Get(ctx, "missing")
         Expect(err).NotTo(HaveOccurred())
         Expect(opt.IsPresent()).To(BeFalse())
-        Expect(listener.L2Errors()).To(HaveLen(1))
+        Expect(listener.L2Errors).To(HaveLen(1))
     })
 })
 ```

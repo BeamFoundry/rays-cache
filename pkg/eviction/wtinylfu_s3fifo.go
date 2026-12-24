@@ -1,8 +1,7 @@
 package eviction
 
 import (
-	"fmt"
-	"hash/fnv"
+	"hash/maphash"
 	"time"
 
 	. "github.com/BeamFoundry/rays-cache/pkg/core"
@@ -27,6 +26,7 @@ var cmSeeds = [cmSketchRows]uint64{
 type countMinSketch[K comparable] struct {
 	doorkeeper map[uint64]struct{}
 	rows       [cmSketchRows][]uint8
+	seed       maphash.Seed
 	mask       uint64
 	sampleSize int
 	additions  int
@@ -40,6 +40,7 @@ func newCountMinSketch[K comparable](capacity int) *countMinSketch[K] {
 	}
 	s := &countMinSketch[K]{
 		doorkeeper: make(map[uint64]struct{}, width),
+		seed:       maphash.MakeSeed(),
 		mask:       width - 1,
 		sampleSize: int(width) * cmResetMultiplier,
 	}
@@ -50,7 +51,7 @@ func newCountMinSketch[K comparable](capacity int) *countMinSketch[K] {
 }
 
 func (s *countMinSketch[K]) increment(key K) {
-	h := hashKey(key)
+	h := maphash.Comparable(s.seed, key)
 	if _, seen := s.doorkeeper[h]; !seen {
 		s.doorkeeper[h] = struct{}{}
 	} else {
@@ -68,7 +69,7 @@ func (s *countMinSketch[K]) increment(key K) {
 }
 
 func (s *countMinSketch[K]) estimate(key K) uint8 {
-	h := hashKey(key)
+	h := maphash.Comparable(s.seed, key)
 	minVal := uint8(cmMaxCount)
 	for i := range cmSketchRows {
 		idx := mixHash(h, cmSeeds[i]) & s.mask
@@ -107,27 +108,6 @@ func mixHash(h, seed uint64) uint64 {
 	x ^= x >> 27
 	x *= 0x94d049bb133111eb
 	return x ^ (x >> 31)
-}
-
-func hashKey[K comparable](key K) uint64 {
-	h := fnv.New64a()
-	switch v := any(key).(type) {
-	case string:
-		//nolint:errcheck // fnv.Hash.Write never returns an error
-		_, _ = h.Write([]byte(v))
-		return h.Sum64()
-	case int:
-		return mixHash(uint64(v), cmSeeds[0]) //nolint:gosec // G115: bit-pattern hash of signed integer key
-	case int64:
-		return mixHash(uint64(v), cmSeeds[0]) //nolint:gosec // G115: bit-pattern hash of signed integer key
-	case uint:
-		return mixHash(uint64(v), cmSeeds[0])
-	case uint64:
-		return mixHash(v, cmSeeds[0])
-	default:
-		_, _ = fmt.Fprint(h, key)
-		return h.Sum64()
-	}
 }
 
 type wtinySegment uint8

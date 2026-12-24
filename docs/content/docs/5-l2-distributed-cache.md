@@ -13,7 +13,7 @@ L2 drivers live in independent Go sub-modules so you only pull the client SDK yo
 1. **Read (`Get` / `GetOrLoad`):** Checks L1 first. On an L1 miss, queries L2, deserializes via the configured `Codec` (and optional `GZIP`), and backfills L1 — clamping the L1 expiration to the remaining L2 TTL reported by the backend.
 2. **Write (`Set` / `SetMany`):** Propagates to L2 according to `writeMode` (`WRITE_THROUGH`, `WRITE_AROUND`, or batched `WRITE_BEHIND`).
 3. **Delete (`Delete` / `DeleteMany`):** Refreshes the current generation, removes from L1, cancels/waits for any pending write-behind batch for the key, and deletes from L2.
-4. **O(1) Generation-Based `Clear()`:** Every physical L2 key embeds a namespace generation counter. `Clear()` atomically bumps the counter (`BumpGeneration`) on L2, immediately making all old keys unreachable without running expensive server-side scans. Each instance periodically refreshes its local generation every `l2.genRefreshTtl` (default `2s`), and immediately upon receiving a remote `CLEAR` invalidation event.
+4. **O(1) Generation-Based `Clear()`:** Every physical L2 key embeds a namespace generation counter. `Clear()` atomically bumps the counter (`BumpGeneration`) on L2 so old keys become unreachable without expensive server-side scans; under `FAIL_OPEN`, if `BumpGeneration` fails, the remote generation state is unknown (it may or may not have advanced on L2) and `Clear()` records the L2 error and returns `nil` without advancing the local generation (use `FAIL_CLOSED` if remote clear failures must return an error). Each peer refreshes its cached generation **on demand** when an L2 operation runs after `l2.genRefreshTtl` (default `2s`) has elapsed — L1 hits do not check generation and refreshing generation does not clear existing L1 entries, so prompt peer L1 invalidation requires an `InvalidationBus` delivering `CLEAR` events (otherwise cached L1 entries can remain until L1 expiration or eviction).
 
 ## Provider Resolution Syntax
 
@@ -166,18 +166,25 @@ rays:
 
 ## Implementing a Custom `L2Store`
 
-To integrate any other remote store (e.g., Hazelcast, DynamoDB, SQL, custom RPC), implement `L2Store` (and optionally register an `L2StoreEngine` Beam with a `Qualifier` tag):
+To integrate any other remote store (e.g., Hazelcast, DynamoDB, SQL, custom RPC), implement `L2Store` and register a qualified `L2StoreEngine` provider on a Rays `Configuration` Beam (matching the built-in drivers):
 
 ```go
-type MyL2Engine struct {
-    Component `Qualifier:"mybackend"`
+type myL2Engine struct{}
+
+func (e *myL2Engine) Store(instance string) (L2Store, Error) {
+    return NewMyL2Store(instance), nil
 }
 
-var _ L2StoreEngine = &MyL2Engine{}
-var _, _ = any(&MyL2Engine{}).(Stereotype)
+type MyL2AutoConfig struct {
+    Configuration
+}
 
-func (e *MyL2Engine) Store(instance string) (L2Store, Error) {
-    return NewMyL2Store(instance), nil
+var _, _ = any(&MyL2AutoConfig{}).(Stereotype)
+
+func (a *MyL2AutoConfig) MyBackend(_ struct {
+    Qualifier `Name:"mybackend"`
+}) L2StoreEngine {
+    return &myL2Engine{}
 }
 ```
 

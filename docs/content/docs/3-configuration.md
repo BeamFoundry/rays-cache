@@ -35,8 +35,8 @@ rays:
         ttl: 30s               # Negative tombstone TTL
       l2:
         provider: ""           # "<driver>" or "<driver>:<instance>", e.g. "redis:primary"
-        ttl: 15m               # Default L2 TTL (0s = no expiration)
-        genRefreshTtl: 2s      # Interval before re-checking the L2 generation counter
+        ttl: 15m               # Default L2 TTL (0s falls back to L1 ttl; set both to 0s for no expiration)
+        genRefreshTtl: 2s      # On-demand staleness window before re-checking the L2 generation counter
       writeBehind:
         bufferSize: 1024       # Max queued entries before dropping / backpressure (>= 1)
         batchSize: 64          # Max entries flushed per L2 SetMany batch (>= 1)
