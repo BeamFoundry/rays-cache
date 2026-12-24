@@ -137,7 +137,12 @@ func (s *Store) Get(ctx context.Context, key string) (Optional[L2Entry], Error) 
 		return OptionalEmpty[L2Entry](), NewCacheWrappedError(CacheL2ErrorName, err, "store", s.name, "key", key)
 	}
 	entry := L2Entry{Value: val}
-	if pttlMs, ttlErr := res[1].AsInt64(); ttlErr == nil && pttlMs > 0 {
+	pttlMs, ttlErr := res[1].AsInt64()
+	if ttlErr == nil && pttlMs <= 0 && pttlMs != -1 {
+		// -2: key expired between GET and PTTL; 0: <1ms left. Treat as miss rather than persistent.
+		return OptionalEmpty[L2Entry](), nil
+	}
+	if ttlErr == nil && pttlMs > 0 {
 		entry.TTL = time.Duration(pttlMs) * time.Millisecond
 		entry.HasTTL = true
 	}
@@ -167,7 +172,11 @@ func (s *Store) GetMany(ctx context.Context, keys []string) (map[string]L2Entry,
 			return nil, NewCacheWrappedError(CacheL2ErrorName, err, "store", s.name, "key", k)
 		}
 		entry := L2Entry{Value: val}
-		if pttlMs, ttlErr := results[i*2+1].AsInt64(); ttlErr == nil && pttlMs > 0 {
+		pttlMs, ttlErr := results[i*2+1].AsInt64()
+		if ttlErr == nil && pttlMs <= 0 && pttlMs != -1 {
+			continue
+		}
+		if ttlErr == nil && pttlMs > 0 {
 			entry.TTL = time.Duration(pttlMs) * time.Millisecond
 			entry.HasTTL = true
 		}
@@ -176,10 +185,17 @@ func (s *Store) GetMany(ctx context.Context, keys []string) (map[string]L2Entry,
 	return out, nil
 }
 
+func pxTTL(ttl time.Duration) time.Duration {
+	if ttl > 0 && ttl < time.Millisecond {
+		return time.Millisecond
+	}
+	return ttl
+}
+
 func (s *Store) Set(ctx context.Context, key string, value []byte, ttl time.Duration) Error {
 	var cmd vk.Completed
 	if ttl > 0 {
-		cmd = s.client.B().Set().Key(key).Value(vk.BinaryString(value)).Px(ttl).Build()
+		cmd = s.client.B().Set().Key(key).Value(vk.BinaryString(value)).Px(pxTTL(ttl)).Build()
 	} else {
 		cmd = s.client.B().Set().Key(key).Value(vk.BinaryString(value)).Build()
 	}
@@ -194,9 +210,10 @@ func (s *Store) SetMany(ctx context.Context, entries map[string][]byte, ttl time
 		return nil
 	}
 	cmds := make([]vk.Completed, 0, len(entries))
+	effTTL := pxTTL(ttl)
 	for k, v := range entries {
-		if ttl > 0 {
-			cmds = append(cmds, s.client.B().Set().Key(k).Value(vk.BinaryString(v)).Px(ttl).Build())
+		if effTTL > 0 {
+			cmds = append(cmds, s.client.B().Set().Key(k).Value(vk.BinaryString(v)).Px(effTTL).Build())
 		} else {
 			cmds = append(cmds, s.client.B().Set().Key(k).Value(vk.BinaryString(v)).Build())
 		}

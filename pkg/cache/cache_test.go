@@ -791,6 +791,12 @@ var _ = Describe("Tiered Cache, L1, Singleflight, WriteBehind, Clone, and Manage
 			})).NotTo(HaveOccurred())
 			Expect(mgr.ApplyRemoteInvalidation(ctx, &InvalidationEvent{
 				InstanceID: "peer",
+				KeyPrefix:  "other:prefix",
+				CacheName:  "users",
+				Action:     InvalidationActions.CLEAR,
+			})).NotTo(HaveOccurred())
+			Expect(mgr.ApplyRemoteInvalidation(ctx, &InvalidationEvent{
+				InstanceID: "peer",
 				CacheName:  "users",
 				Action:     InvalidationActions.CLEAR,
 			})).NotTo(HaveOccurred())

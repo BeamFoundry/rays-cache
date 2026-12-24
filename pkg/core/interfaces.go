@@ -218,6 +218,7 @@ func (NoopCacheEventListener) OnL2Error(context.Context, *CacheEvent) {}
 type InvalidationEvent struct {
 	Timestamp  time.Time          `json:"timestamp"`
 	InstanceID string             `json:"instance_id"`
+	KeyPrefix  string             `json:"key_prefix,omitempty"`
 	CacheName  string             `json:"cache_name"`
 	Keys       []string           `json:"keys,omitempty"`
 	Action     InvalidationAction `json:"action"`

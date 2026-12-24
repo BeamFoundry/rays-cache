@@ -203,17 +203,19 @@ var _ = Describe("Cache Autoconfig", func() {
 		Expect(GetContainer().Initialize()).To(HaveOccurred())
 	})
 
-	It("rejects invalid enum values in defaults and named cache configs", func() {
-		invalidEnums := []map[string]any{
+	It("rejects invalid enum values and invalid CacheConfig fields in defaults and named cache configs", func() {
+		invalidConfigs := []map[string]any{
 			{"defaults": map[string]any{"policy": "NO_SUCH_POLICY"}},
 			{"defaults": map[string]any{"cloneMode": "NO_SUCH_CLONE"}},
 			{"defaults": map[string]any{"codec": "NO_SUCH_CODEC"}},
 			{"defaults": map[string]any{"compression": "NO_SUCH_COMP"}},
 			{"defaults": map[string]any{"writeMode": "NO_SUCH_WRITE"}},
 			{"defaults": map[string]any{"failMode": "NO_SUCH_FAIL"}},
+			{"defaults": map[string]any{"shards": 0}},
 			{"caches": map[string]any{"bad": map[string]any{"policy": "NO_SUCH_POLICY"}}},
+			{"caches": map[string]any{"bad": map[string]any{"shards": 0}}},
 		}
-		for _, cfgMap := range invalidEnums {
+		for _, cfgMap := range invalidConfigs {
 			GetContainer().Reset()
 			GetContainer().EnableScanning()
 			Expect(GetContainer().LoadConfigAt(cfgMap, "rays.cache")).NotTo(HaveOccurred())

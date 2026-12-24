@@ -4,6 +4,7 @@ go 1.27.2
 
 require (
 	github.com/BeamFoundry/rays v0.6.0-rc.2
+	github.com/BeamFoundry/rays-cache v0.0.0-20261224121638-70a4604465c9 // x-release-please-version
 	github.com/onsi/ginkgo/v2 v2.40.2
 	github.com/onsi/gomega v1.47.4
 	github.com/redis/go-redis/v9 v9.24.1
@@ -32,6 +33,5 @@ require (
 	golang.org/x/term v0.49.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/tools v0.54.0 // indirect
-	gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )

@@ -5,7 +5,6 @@ package valkey_test
 import (
 	"context"
 	"os"
-	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -14,11 +13,6 @@ import (
 
 	valkeydriver "github.com/BeamFoundry/rays-cache/pkg/l2/drivers/valkey"
 )
-
-func TestValkeyIntegration(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "Valkey L2 Integration Suite")
-}
 
 var _ = Describe("Valkey L2 Integration", func() {
 	It("round-trips values, TTL, and generations against a live Valkey server", func() {

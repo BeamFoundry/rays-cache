@@ -237,6 +237,9 @@ func (m *DefaultCacheManager) ApplyRemoteInvalidation(ctx context.Context, event
 	if event == nil || (event.InstanceID != "" && event.InstanceID == m.instanceID) {
 		return nil
 	}
+	if event.KeyPrefix != "" && event.KeyPrefix != m.keyPrefix {
+		return nil
+	}
 	if event.CacheName != "" {
 		if c, ok := m.Lookup(event.CacheName).Get(); ok {
 			return c.ApplyRemoteInvalidation(ctx, event)
@@ -289,7 +292,7 @@ func (m *DefaultCacheManager) Close() Error {
 }
 
 type l2Aware interface {
-	hasL2() bool
+	HasL2() bool
 }
 
 func checkExistingCompatibility[K comparable, V any](existing UntypedCache, name string, opts *CacheOptions[K, V]) (Cache[K, V], Error) {
@@ -298,7 +301,7 @@ func checkExistingCompatibility[K comparable, V any](existing UntypedCache, name
 		return nil, NewCacheError(CacheConfigErrorName, "registered cache has incompatible key/value types", "cache", name)
 	}
 	if opts.DisableL2 {
-		if aware, ok := existing.(l2Aware); ok && aware.hasL2() {
+		if aware, ok := existing.(l2Aware); ok && aware.HasL2() {
 			return nil, NewCacheError(CacheConfigErrorName, "registered cache has L2 enabled but caller requested L1-only mode", "cache", name)
 		}
 	}

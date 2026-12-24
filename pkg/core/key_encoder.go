@@ -34,10 +34,11 @@ type canonicalVisitKey struct {
 }
 
 type canonicalEncoder struct {
-	active         map[canonicalVisitKey]struct{}
-	steps          int
-	totalBytes     int
-	rejectPointers bool
+	active           map[canonicalVisitKey]struct{}
+	steps            int
+	totalBytes       int
+	rejectPointers   bool
+	normalizeNegZero bool
 }
 
 // DefaultKeyEncoder encodes comparable Go keys deterministically without delimiter collisions.
@@ -133,8 +134,9 @@ func EncodeArgsKey(prefix string, args ...any) (string, Error) {
 
 func encodeCanonicalRoot(rv reflect.Value, rejectPointers bool) (string, Error) {
 	enc := &canonicalEncoder{
-		active:         make(map[canonicalVisitKey]struct{}),
-		rejectPointers: rejectPointers,
+		active:           make(map[canonicalVisitKey]struct{}),
+		rejectPointers:   rejectPointers,
+		normalizeNegZero: rejectPointers,
 	}
 	var buf bytes.Buffer
 	if err := enc.encodeValue(&buf, rv); err != nil {
@@ -231,7 +233,7 @@ func (e *canonicalEncoder) encodeValue(buf *bytes.Buffer, rv reflect.Value) Erro
 		buf.WriteString(strconv.FormatUint(rv.Uint(), decimalBase))
 	case reflect.Float32:
 		f := float32(rv.Float())
-		if f == 0 {
+		if e.normalizeNegZero && f == 0 {
 			f = 0
 		}
 		buf.WriteString("f:")
@@ -239,7 +241,7 @@ func (e *canonicalEncoder) encodeValue(buf *bytes.Buffer, rv reflect.Value) Erro
 		buf.WriteString(strconv.FormatUint(uint64(math.Float32bits(f)), hexBase))
 	case reflect.Float64:
 		f := rv.Float()
-		if f == 0 {
+		if e.normalizeNegZero && f == 0 {
 			f = 0
 		}
 		buf.WriteString("f:")

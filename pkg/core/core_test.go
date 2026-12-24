@@ -373,8 +373,21 @@ var _ = Describe("Core types, config, and key encoding", func() {
 			_, err = EncodeArgsKey("iface", ifaceHolder{V: nil})
 			Expect(err).NotTo(HaveOccurred())
 
-			// Float zero normalization inside maps
-			mDup := map[any]int{float32(0): 1, float32(math.Copysign(0, -1)): 1}
+			// EncodeArgsKey keeps +0.0 and -0.0 distinct for both float32 and float64
+			az32Pos, err := EncodeArgsKey("fz", float32(0))
+			Expect(err).NotTo(HaveOccurred())
+			az32Neg, err := EncodeArgsKey("fz", float32(math.Copysign(0, -1)))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(az32Pos).NotTo(Equal(az32Neg))
+
+			az64Pos, err := EncodeArgsKey("fz64", float64(0))
+			Expect(err).NotTo(HaveOccurred())
+			az64Neg, err := EncodeArgsKey("fz64", math.Copysign(0, -1))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(az64Pos).NotTo(Equal(az64Neg))
+
+			// Float zero keys inside maps remain distinct in EncodeArgsKey
+			mDup := map[any]int{float32(0): 1, float32(math.Copysign(0, -1)): 2}
 			_, err = EncodeArgsKey("mapf", mDup)
 			Expect(err).NotTo(HaveOccurred())
 

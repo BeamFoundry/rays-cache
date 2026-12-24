@@ -2,14 +2,15 @@ package memcache
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"math"
 	"net"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	mc "github.com/bradfitz/gomemcache/memcache"
@@ -29,6 +30,7 @@ const (
 	maxRelativeExpirationSec = 30 * 24 * 3600
 	minPrintableASCII        = 0x21
 	maxPrintableASCII        = 0x7e
+	generationSeedMask       = (uint64(1) << 60) - 1
 )
 
 // MemcacheConfigOverride can be implemented by a Beam to customize [*mc.Client] per instance.
@@ -89,10 +91,9 @@ type memcacheClient interface {
 
 // Store implements [L2Store] backed by gomemcache.
 type Store struct {
-	client   memcacheClient
-	nowFunc  func() time.Time
-	name     string
-	lastSeed atomic.Uint64
+	client  memcacheClient
+	nowFunc func() time.Time
+	name    string
 }
 
 // NewStore creates a Memcached [L2Store] connected to servers.
@@ -139,14 +140,12 @@ func (s *Store) now() time.Time {
 }
 
 func (s *Store) nextGenerationSeed() uint64 {
-	candidate := uint64(max(s.now().UnixNano(), 1))
-	for {
-		prev := s.lastSeed.Load()
-		next := max(candidate, prev+1)
-		if s.lastSeed.CompareAndSwap(prev, next) {
-			return next
-		}
-	}
+	var buf [8]byte
+	//nolint:errcheck // crypto/rand.Read always fills buf and never returns an error in Go 1.24+
+	_, _ = rand.Read(buf[:])
+	// 60-bit non-zero random seed avoids namespace reuse across restarts and skewed clocks
+	// while leaving ample headroom for subsequent Increment calls.
+	return (binary.BigEndian.Uint64(buf[:]) & generationSeedMask) | 1
 }
 
 func (s *Store) Get(ctx context.Context, key string) (Optional[L2Entry], Error) {

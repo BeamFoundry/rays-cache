@@ -266,7 +266,7 @@ var _ = Describe("Cache Internal Edge Cases (100% Statement Coverage)", func() {
 			flushedKeys = append(flushedKeys, keys...)
 			flushedMu.Unlock()
 		})
-		wbFlush.CancelByEncoded() // empty no-op
+		Expect(wbFlush.CancelByEncoded(ctx)).NotTo(HaveOccurred()) // empty no-op
 		wbFlush.Enqueue("f1", "ek1", []byte("1"), 5*time.Second, true)
 		Eventually(func() int {
 			_, sets, _ := l2Flush.CallCounts()
@@ -284,7 +284,7 @@ var _ = Describe("Cache Internal Edge Cases (100% Statement Coverage)", func() {
 		wbExp.Enqueue("exp-k", "exp-ek", []byte("old"), 2*time.Second, true)
 		wbExp.Enqueue("cancel-k", "cancel-ek", []byte("c"), 10*time.Second, true)
 		wbExp.Enqueue("keep-k", "keep-ek", []byte("k"), 10*time.Second, true)
-		wbExp.CancelByEncoded("cancel-ek")
+		Expect(wbExp.CancelByEncoded(ctx, "cancel-ek")).NotTo(HaveOccurred())
 		wbExp.Enqueue("cancel-k", "cancel-ek", []byte("c2"), 10*time.Second, true)
 		clk.Advance(3 * time.Second) // exp-k expires, keep-k & cancel-k have 7s remaining
 		wbExp.Flush(ctx)
@@ -299,6 +299,20 @@ var _ = Describe("Cache Internal Edge Cases (100% Statement Coverage)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(optRe.IsPresent()).To(BeTrue())
 		wbExp.Close()
+
+		// Conservative TTL bucketing batches entries with slightly different remaining TTLs into one SetMany call
+		l2Bucket := cachetesting.NewFakeL2Store("l2-bucket", clk)
+		wbBucket := newWriteBehindQueue(l2Bucket, clk, WriteBehindConfig{BufferSize: 8, BatchSize: 8, FlushInterval: time.Hour}, nil, nil)
+		wbBucket.Enqueue("b1", "b1", []byte("1"), 5*time.Second, true)
+		clk.Advance(20 * time.Millisecond)
+		wbBucket.Enqueue("b2", "b2", []byte("2"), 5*time.Second, true)
+		clk.Advance(10 * time.Millisecond) // remaining TTLs are 4.97s and 4.99s -> both bucket to 4.9s
+		wbBucket.Enqueue("b3", "b3", []byte("3"), 55*time.Millisecond, false)
+		wbBucket.Enqueue("b4", "b4", []byte("4"), 5*time.Millisecond, false)
+		wbBucket.Flush(ctx)
+		wbBucket.Close()
+		_, bucketSets, _ := l2Bucket.CallCounts()
+		Expect(bucketSets).To(Equal(3)) // 1 batched call for {b1,b2}, 1 for b3 (50ms), 1 for b4 (5ms)
 
 		// Deterministic write-behind buffer saturation eviction (maxBuffer=2, batchSize=10)
 		wbSat := newWriteBehindQueue(l2, clk, WriteBehindConfig{BufferSize: 2, BatchSize: 10, FlushInterval: time.Hour}, nil, nil)
@@ -828,7 +842,60 @@ var _ = Describe("Cache Internal Edge Cases (100% Statement Coverage)", func() {
 		Eventually(clearDone, time.Second).Should(Receive(BeNil()))
 		wbHookL2.onSetMany = nil
 
-		// Remote DELETE cancels queued write-behind entry without re-deleting L2
+		// Remote DELETE with canceled ctx while SetMany is in flight returns context error
+		setManyEntered3 := make(chan struct{})
+		setManyProceed3 := make(chan struct{})
+		wbHookL2.onSetMany = func() {
+			close(setManyEntered3)
+			<-setManyProceed3
+		}
+		Expect(wbCache.Set(ctx, "wb-ctx", "v3")).NotTo(HaveOccurred())
+		Eventually(setManyEntered3, time.Second).Should(BeClosed())
+
+		canceledCtx, cancelNow := context.WithCancel(ctx)
+		cancelNow()
+		Expect(wbCache.Delete(canceledCtx, "wb-ctx")).To(HaveOccurred())
+		Expect(wbCache.Clear(canceledCtx)).To(HaveOccurred())
+		Expect(wbCache.ApplyRemoteInvalidation(canceledCtx, &InvalidationEvent{
+			InstanceID: "peer",
+			CacheName:  "wb-barrier",
+			Action:     InvalidationActions.DELETE,
+			Reason:     InvalidationReasons.DELETE,
+			Keys:       []string{"wb-ctx"},
+		})).To(HaveOccurred())
+		Expect(wbCache.ApplyRemoteInvalidation(canceledCtx, &InvalidationEvent{
+			InstanceID: "peer",
+			CacheName:  "wb-barrier",
+			Action:     InvalidationActions.CLEAR,
+			Reason:     InvalidationReasons.CLEAR,
+		})).To(HaveOccurred())
+		close(setManyProceed3)
+		wbHookL2.onSetMany = nil
+
+		// Remote EVICTION / EXPIRED / WRITE events do NOT cancel queued local write-behind entries,
+		// and mismatched KeyPrefix events are ignored.
+		Expect(wbCache.ApplyRemoteInvalidation(ctx, &InvalidationEvent{
+			InstanceID: "peer",
+			KeyPrefix:  "wrong:prefix",
+			CacheName:  "wb-barrier",
+			Action:     InvalidationActions.DELETE,
+			Reason:     InvalidationReasons.DELETE,
+			Keys:       []string{"wb-k2"},
+		})).NotTo(HaveOccurred())
+		Expect(wbCache.ApplyRemoteInvalidation(ctx, &InvalidationEvent{
+			InstanceID: "peer",
+			CacheName:  "wb-barrier",
+			Action:     InvalidationActions.DELETE,
+			Reason:     InvalidationReasons.EVICTION,
+			Keys:       []string{"wb-k2"},
+		})).NotTo(HaveOccurred())
+		Expect(wbCache.ApplyRemoteInvalidation(ctx, &InvalidationEvent{
+			InstanceID: "peer",
+			CacheName:  "wb-barrier",
+			Action:     InvalidationActions.DELETE,
+			Reason:     InvalidationReasons.WRITE,
+			Keys:       []string{"wb-k2"},
+		})).NotTo(HaveOccurred())
 		Expect(wbCache.ApplyRemoteInvalidation(ctx, &InvalidationEvent{
 			InstanceID: "peer",
 			CacheName:  "wb-barrier",
@@ -842,6 +909,24 @@ var _ = Describe("Cache Internal Edge Cases (100% Statement Coverage)", func() {
 			Action:     InvalidationActions.CLEAR,
 			Reason:     InvalidationReasons.CLEAR,
 		})).NotTo(HaveOccurred())
+
+		// Synchronous bus flush notification releases in-flight state before notifying peers (no deadlock!)
+		syncBus := cachetesting.NewRecordingInvalidationBus(true)
+		syncL2 := cachetesting.NewFakeL2Store("sync-wb", clk)
+		syncCfg := DefaultCacheConfig()
+		syncCfg.JanitorInterval = 0
+		syncCfg.WriteMode = WriteModes.WRITE_BEHIND
+		syncCfg.WriteBehind = WriteBehindConfig{BufferSize: 4, BatchSize: 1, FlushInterval: time.Hour}
+		peerA, err := NewCache[string, string]("sync-cache", WithConfig[string, string](syncCfg), WithL2Store[string, string](syncL2), WithInvalidationBus[string, string](syncBus), WithInstanceID[string, string]("peer-a"), WithClock[string, string](clk))
+		Expect(err).NotTo(HaveOccurred())
+		peerB, err := NewCache[string, string]("sync-cache", WithConfig[string, string](syncCfg), WithL2Store[string, string](syncL2), WithInvalidationBus[string, string](syncBus), WithInstanceID[string, string]("peer-b"), WithClock[string, string](clk))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(syncBus.Subscribe(peerA.ApplyRemoteInvalidation)).NotTo(HaveOccurred())
+		Expect(syncBus.Subscribe(peerB.ApplyRemoteInvalidation)).NotTo(HaveOccurred())
+		Expect(peerA.Set(ctx, "shared", "from-a")).NotTo(HaveOccurred())
+		Expect(peerB.Set(ctx, "shared", "from-b")).NotTo(HaveOccurred())
+		Expect(peerA.Close()).NotTo(HaveOccurred())
+		Expect(peerB.Close()).NotTo(HaveOccurred())
 
 		// Exercise negative SetMany / Set with write-behind and clone error after flights.Do
 		negL2 := cachetesting.NewFakeL2Store("neg-wb", clk)

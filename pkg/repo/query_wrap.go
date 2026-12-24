@@ -23,7 +23,20 @@ const (
 var (
 	errorInterfaceType = reflect.TypeFor[error]()
 	reflectTypeType    = reflect.TypeFor[reflect.Type]()
+	anyInterfaceType   = reflect.TypeFor[any]()
+	errBypassQueryFill = NewCacheError(CacheErrorName, "skip caching query result")
 )
+
+type queryNilSentinel struct{}
+
+type l2CapableCache interface {
+	HasL2() bool
+}
+
+func cacheUsesL2(qc Cache[string, any]) bool {
+	aware, ok := qc.(l2CapableCache)
+	return ok && aware.HasL2()
+}
 
 // WrapQueryFunc decorates a reflection-generated repository query function (such as those created
 // by rays-orm or rays-data-mongo in PostConstruct) according to its `@:"Cache{...}"` / `@:"CacheSkip"` /
@@ -88,6 +101,7 @@ func (r *RepositoryCache[T, K]) WrapQueryFunc(
 	txAware := r.meta.TxAware && !fieldMeta.BypassTx
 	hasErrOut := hasTrailingError(ft)
 	primaryOutType := ft.Out(0)
+	useWireEncoding := cacheUsesL2(qc) && !fieldMeta.L1Only && !r.meta.L1Only
 
 	return func(args []reflect.Value) []reflect.Value {
 		if r.txProvider.ShouldBypassRead(txAware) || hasDynamicFuncArg(args) {
@@ -101,38 +115,53 @@ func (r *RepositoryCache[T, K]) WrapQueryFunc(
 		}
 
 		ctx := r.currentContext()
-		if cached, getErr := qc.Get(ctx, cacheKey); getErr == nil {
-			if val, present := cached.Get(); present {
-				if outs, matched := buildReturnValues(ft, primaryOutType, val, hasErrOut); matched {
-					return outs
+		var directOuts []reflect.Value
+		cached, loadErr := qc.GetOrLoad(ctx, cacheKey, func(_ context.Context) (Optional[any], Error) {
+			outs := baseFn(args)
+			if hasErrOut && !outs[len(outs)-1].IsNil() {
+				directOuts = outs
+				return OptionalEmpty[any](), errBypassQueryFill
+			}
+			primaryVal := outs[0]
+			if isEmptyResult(primaryVal) {
+				if !cacheNil {
+					directOuts = outs
+					return OptionalEmpty[any](), errBypassQueryFill
 				}
+				if useWireEncoding {
+					return OptionalOf[any](queryWireNil), nil
+				}
+				return OptionalOf[any](queryNilSentinel{}), nil
+			}
+			if !useWireEncoding {
+				// L1-only query caches keep the lossless typed Go value directly (preserving json:"-" and unexported fields).
+				return OptionalOf[any](primaryVal.Interface()), nil
+			}
+			encodedVal, encErr := encodeQueryResult(primaryOutType, primaryVal)
+			if encErr != nil {
+				r.logCacheError(ctx, "Failed to encode query result for caching", encErr)
+				directOuts = outs
+				return OptionalEmpty[any](), errBypassQueryFill
+			}
+			return OptionalOf[any](encodedVal), nil
+		}, entryOpts...)
+
+		if loadErr != nil {
+			if directOuts != nil {
+				return directOuts
+			}
+			if loadErr != errBypassQueryFill {
+				r.logCacheError(ctx, "Failed to execute query cache lookup", loadErr)
+			}
+			return baseFn(args)
+		}
+
+		if val, present := cached.Get(); present {
+			if outs, matched := buildReturnValues(ft, primaryOutType, val, hasErrOut); matched {
+				return outs
 			}
 		}
-
-		outs := baseFn(args)
-		if hasErrOut && !outs[len(outs)-1].IsNil() {
-			return outs
-		}
-
-		primaryVal := outs[0]
-		if isEmptyResult(primaryVal) {
-			if cacheNil {
-				if setErr := qc.Set(ctx, cacheKey, queryWireNil, entryOpts...); setErr != nil {
-					r.logCacheError(ctx, "Failed to cache negative query result", setErr)
-				}
-			}
-			return outs
-		}
-
-		encodedVal, encErr := encodeQueryResult(primaryOutType, primaryVal)
-		if encErr != nil {
-			r.logCacheError(ctx, "Failed to encode query result for caching", encErr)
-			return outs
-		}
-		if setErr := qc.Set(ctx, cacheKey, encodedVal, entryOpts...); setErr != nil {
-			r.logCacheError(ctx, "Failed to cache query result", setErr)
-		}
-		return outs
+		return baseFn(args)
 	}, nil
 }
 
@@ -151,6 +180,7 @@ func (r *RepositoryCache[T, K]) wrapEvictFunc(
 	}
 	txAware := r.meta.TxAware && !fieldMeta.BypassTx
 	hasErrOut := hasTrailingError(field.Type)
+	metaCopy := *fieldMeta
 
 	return func(args []reflect.Value) []reflect.Value {
 		outs := baseFn(args)
@@ -158,7 +188,7 @@ func (r *RepositoryCache[T, K]) wrapEvictFunc(
 			return outs
 		}
 		ctx := r.currentContext()
-		if fieldMeta.Mode == FieldCacheEvictAll {
+		if metaCopy.Mode == FieldCacheEvictAll {
 			if evErr := r.txProvider.DeferOrRun(ctx, txAware, func(c context.Context) Error {
 				return r.InvalidateAll(c)
 			}); evErr != nil {
@@ -175,7 +205,7 @@ func (r *RepositoryCache[T, K]) wrapEvictFunc(
 			return outs
 		}
 		if evErr := r.txProvider.DeferOrRun(ctx, txAware, func(c context.Context) Error {
-			return qc.Delete(c, cacheKey)
+			return r.evictQueryKey(c, &metaCopy, qc, cacheKey)
 		}); evErr != nil {
 			r.logCacheError(ctx, "Failed to evict query cache entry", evErr)
 		}
@@ -266,12 +296,26 @@ func optionalElemType(t reflect.Type) (reflect.Type, bool) {
 		return nil, false
 	}
 	vtMethod, hasVT := t.MethodByName(methodValueType)
-	_, hasSet := reflect.PointerTo(t).MethodByName(methodSetAnyValue)
-	if !hasVT || !hasSet || vtMethod.Type.NumIn() != 1 || vtMethod.Type.NumOut() != 1 || vtMethod.Type.Out(0) != reflectTypeType {
+	getMethod, hasGet := t.MethodByName(methodGet)
+	setMethod, hasSet := reflect.PointerTo(t).MethodByName(methodSetAnyValue)
+	if !hasVT || !hasGet || !hasSet {
+		return nil, false
+	}
+	if vtMethod.Type.NumIn() != 1 || vtMethod.Type.NumOut() != 1 || vtMethod.Type.Out(0) != reflectTypeType {
+		return nil, false
+	}
+	if getMethod.Type.NumIn() != 1 || getMethod.Type.NumOut() != 2 || getMethod.Type.Out(1).Kind() != reflect.Bool {
+		return nil, false
+	}
+	if setMethod.Type.NumIn() != 2 || setMethod.Type.In(1) != anyInterfaceType ||
+		setMethod.Type.NumOut() != 1 || !setMethod.Type.Out(0).Implements(errorInterfaceType) {
 		return nil, false
 	}
 	elemType, ok := reflect.Zero(t).MethodByName(methodValueType).Call(nil)[0].Interface().(reflect.Type)
-	return elemType, ok
+	if !ok || getMethod.Type.Out(0) != elemType {
+		return nil, false
+	}
+	return elemType, true
 }
 
 func encodeQueryResult(primaryType reflect.Type, primaryVal reflect.Value) (string, Error) {
@@ -291,6 +335,9 @@ func encodeQueryResult(primaryType reflect.Type, primaryVal reflect.Value) (stri
 }
 
 func decodeQueryResult(primaryType reflect.Type, val any) (reflect.Value, bool) {
+	if _, isNil := val.(queryNilSentinel); isNil {
+		return reflect.Zero(primaryType), true
+	}
 	if s, ok := val.(string); ok {
 		if s == queryWireNil {
 			return reflect.Zero(primaryType), true

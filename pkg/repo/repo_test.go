@@ -648,29 +648,28 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			Expect(wrappedCountMiss([]reflect.Value{reflect.ValueOf("opt-mismatch")})[0].Int()).To(Equal(int64(77)))
 			Expect(countMissCalls).To(Equal(1))
 
-			// Non-JSON-marshalable query result logs encoding error and returns baseFn result without failing
-			fUnmarsh := reflect.StructField{
-				Name: "QUnmarsh",
-				Type: reflect.TypeFor[func(string) struct{ Fn func() }](),
-				Tag:  reflect.StructTag(`@:"Cache"`),
+			// Lossless L1-only query caching preserves json:"-" and unexported fields without JSON stripping
+			type secretRecord struct {
+				Public  string `json:"public"`
+				Hidden  string `json:"-"`
+				private string
 			}
-			wrappedUnmarsh, err := rc.WrapQueryFunc(&fUnmarsh, func([]reflect.Value) []reflect.Value {
-				return []reflect.Value{reflect.ValueOf(struct{ Fn func() }{Fn: func() {}})}
+			fLossless := reflect.StructField{
+				Name: "QLossless",
+				Type: reflect.TypeFor[func(string) secretRecord](),
+				Tag:  reflect.StructTag(`@:"Cache{l1Only=true}"`),
+			}
+			losslessCalls := 0
+			wrappedLossless, err := rc.WrapQueryFunc(&fLossless, func([]reflect.Value) []reflect.Value {
+				losslessCalls++
+				return []reflect.Value{reflect.ValueOf(secretRecord{Public: "pub", Hidden: "secret", private: "priv"})}
 			})
 			Expect(err).NotTo(HaveOccurred())
-			_ = wrappedUnmarsh([]reflect.Value{reflect.ValueOf("u1")})
-
-			// Non-JSON-marshalable Optional query result
-			fUnmarshOpt := reflect.StructField{
-				Name: "QUnmarshOpt",
-				Type: reflect.TypeFor[func(string) Optional[func()]](),
-				Tag:  reflect.StructTag(`@:"Cache"`),
-			}
-			wrappedUnmarshOpt, err := rc.WrapQueryFunc(&fUnmarshOpt, func([]reflect.Value) []reflect.Value {
-				return []reflect.Value{reflect.ValueOf(OptionalOf(func() {}))}
-			})
-			Expect(err).NotTo(HaveOccurred())
-			_ = wrappedUnmarshOpt([]reflect.Value{reflect.ValueOf("u2")})
+			r1 := wrappedLossless([]reflect.Value{reflect.ValueOf("s1")})[0].Interface().(secretRecord)
+			r2 := wrappedLossless([]reflect.Value{reflect.ValueOf("s1")})[0].Interface().(secretRecord)
+			Expect(losslessCalls).To(Equal(1))
+			Expect(r1).To(Equal(secretRecord{Public: "pub", Hidden: "secret", private: "priv"}))
+			Expect(r2).To(Equal(r1))
 
 			// Optional wire payload decoding to nil inner value fails SetAnyValue -> treated as miss
 			Expect(qCache.Set(ctx, kPoison, "\x00rq:o:null")).NotTo(HaveOccurred())
@@ -823,6 +822,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				ListUsers func(string) ([]userEntity, Error) `@:"Cache"`
 				FindOpt   func(string) Optional[*userEntity] `@:"Cache"`
 				LocalOnly func(string) *userEntity           `@:"Cache{l1Only=true}"`
+				EvictLoc  func(string) Error                 `@:"CacheEvict{key=LocalOnly}"`
 			}
 			txMgr := (tx.DefaultTransactionManager{}).New()
 			extractor := func(u *userEntity) (uint, bool) {
@@ -882,11 +882,109 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			Expect(gotOpt.OrElse(nil).Name).To(Equal("Seven"))
 
 			// l1Only=true field on L2-backed repo uses dedicated L1-only region and never reads L2 on L1 miss
+			locCalls := 0
 			wLocal1, err := rc1.WrapQueryFunc(&fLocal, func([]reflect.Value) []reflect.Value {
+				locCalls++
 				return []reflect.Value{reflect.ValueOf(&userEntity{ID: 9, Name: "Local"})}
 			})
 			Expect(err).NotTo(HaveOccurred())
 			_ = wLocal1([]reflect.Value{reflect.ValueOf("loc")})
+			_ = wLocal1([]reflect.Value{reflect.ValueOf("loc")})
+			Expect(locCalls).To(Equal(1))
+
+			// Keyed CacheEvict without explicit region also evicts from the implicit .l1 region!
+			fEvictLoc, _ := rt.FieldByName("EvictLoc")
+			wEvictLoc, err := rc1.WrapQueryFunc(&fEvictLoc, func([]reflect.Value) []reflect.Value {
+				return []reflect.Value{reflect.Zero(reflect.TypeFor[Error]())}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_ = wEvictLoc([]reflect.Value{reflect.ValueOf("loc")})
+			_ = wLocal1([]reflect.Value{reflect.ValueOf("loc")})
+			Expect(locCalls).To(Equal(2))
+
+			// Stale L2 query load racing with Save/InvalidateQueries is fenced and does NOT repopulate cache
+			fStaleQ := reflect.StructField{
+				Name: "StaleQ",
+				Type: reflect.TypeFor[func(string) *userEntity](),
+				Tag:  reflect.StructTag(`@:"Cache"`),
+			}
+			staleEntered := make(chan struct{})
+			staleProceed := make(chan struct{})
+			staleCalls := 0
+			wStale, err := rc1.WrapQueryFunc(&fStaleQ, func([]reflect.Value) []reflect.Value {
+				staleCalls++
+				if staleCalls == 1 {
+					close(staleEntered)
+					<-staleProceed
+					return []reflect.Value{reflect.ValueOf(&userEntity{ID: 1, Name: "StaleBeforeSave"})}
+				}
+				return []reflect.Value{reflect.ValueOf(&userEntity{ID: 1, Name: "FreshAfterSave"})}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			staleDone := make(chan struct{})
+			go func() {
+				defer close(staleDone)
+				_ = wStale([]reflect.Value{reflect.ValueOf("race")})
+			}()
+			Eventually(staleEntered, time.Second).Should(BeClosed())
+			Expect(rc1.InvalidateQueries(context.Background())).NotTo(HaveOccurred())
+			close(staleProceed)
+			Eventually(staleDone, time.Second).Should(BeClosed())
+			Expect(wStale([]reflect.Value{reflect.ValueOf("race")})[0].Interface().(*userEntity).Name).To(Equal("FreshAfterSave"))
+
+			// L2-enabled query cache: negative cache wire sentinel, non-JSON-marshalable struct/Optional errors,
+			// and fake Optional-like structs with mismatched method signatures
+			fL2Nil := reflect.StructField{
+				Name: "L2Nil",
+				Type: reflect.TypeFor[func(string) *userEntity](),
+				Tag:  reflect.StructTag(`@:"Cache{cacheNil=true}"`),
+			}
+			l2NilCalls := 0
+			wL2Nil, err := rc1.WrapQueryFunc(&fL2Nil, func([]reflect.Value) []reflect.Value {
+				l2NilCalls++
+				return []reflect.Value{reflect.Zero(reflect.TypeFor[*userEntity]())}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(wL2Nil([]reflect.Value{reflect.ValueOf("missing")})[0].IsNil()).To(BeTrue())
+			Expect(wL2Nil([]reflect.Value{reflect.ValueOf("missing")})[0].IsNil()).To(BeTrue())
+			Expect(l2NilCalls).To(Equal(1))
+
+			fUnmarsh := reflect.StructField{
+				Name: "L2Unmarsh",
+				Type: reflect.TypeFor[func(string) struct{ Fn func() }](),
+				Tag:  reflect.StructTag(`@:"Cache"`),
+			}
+			wUnmarsh, err := rc1.WrapQueryFunc(&fUnmarsh, func([]reflect.Value) []reflect.Value {
+				return []reflect.Value{reflect.ValueOf(struct{ Fn func() }{Fn: func() {}})}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_ = wUnmarsh([]reflect.Value{reflect.ValueOf("u1")})
+
+			fUnmarshOpt := reflect.StructField{
+				Name: "L2UnmarshOpt",
+				Type: reflect.TypeFor[func(string) Optional[func()]](),
+				Tag:  reflect.StructTag(`@:"Cache"`),
+			}
+			wUnmarshOpt, err := rc1.WrapQueryFunc(&fUnmarshOpt, func([]reflect.Value) []reflect.Value {
+				return []reflect.Value{reflect.ValueOf(OptionalOf(func() {}))}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_ = wUnmarshOpt([]reflect.Value{reflect.ValueOf("u2")})
+
+			for _, fakeOptType := range []reflect.Type{
+				reflect.TypeFor[func(string) fakeOptBadVT](),
+				reflect.TypeFor[func(string) fakeOptBadGet](),
+				reflect.TypeFor[func(string) fakeOptBadSet](),
+				reflect.TypeFor[func(string) fakeOptMismatchElem](),
+			} {
+				ff := reflect.StructField{Name: "FakeOpt_" + fakeOptType.Out(0).Name(), Type: fakeOptType, Tag: reflect.StructTag(`@:"Cache"`)}
+				wf, wErr := rc1.WrapQueryFunc(&ff, func([]reflect.Value) []reflect.Value {
+					return []reflect.Value{reflect.Zero(fakeOptType.Out(0))}
+				})
+				Expect(wErr).NotTo(HaveOccurred())
+				_ = wf([]reflect.Value{reflect.ValueOf("k")})
+			}
+
 			beforeGets, _, _ := l2.CallCounts()
 			wLocal2, err := rc2.WrapQueryFunc(&fLocal, func([]reflect.Value) []reflect.Value {
 				return []reflect.Value{reflect.ValueOf(&userEntity{ID: 9, Name: "Local2"})}
@@ -961,9 +1059,40 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				_, sErr := rc1.Save(&userEntity{ID: 62, Name: "TxL2Fail"}, func(u *userEntity) (*userEntity, Error) { return u, nil })
 				return sErr
 			})).NotTo(HaveOccurred())
+
+			// Closing only the .l1 region while default region stays open covers evictQueryKey error propagation from .l1
+			l2.SetDeleteError(nil)
+			l1QC, err := cache.GetCache[string, any](mgr1, "l2users.q.l1", WithDisableL2[string, any]())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(l1QC.Close()).NotTo(HaveOccurred())
+			_ = wEvictLoc([]reflect.Value{reflect.ValueOf("loc-closed-l1")})
 		})
 	})
 })
+
+type fakeOptBadVT struct{}
+
+func (fakeOptBadVT) ValueType() int         { return 0 }
+func (fakeOptBadVT) Get() (int, bool)       { return 0, true }
+func (*fakeOptBadVT) SetAnyValue(any) Error { return nil }
+
+type fakeOptBadGet struct{}
+
+func (fakeOptBadGet) ValueType() reflect.Type { return reflect.TypeFor[int]() }
+func (fakeOptBadGet) Get() int                { return 0 }
+func (*fakeOptBadGet) SetAnyValue(any) Error  { return nil }
+
+type fakeOptBadSet struct{}
+
+func (fakeOptBadSet) ValueType() reflect.Type { return reflect.TypeFor[int]() }
+func (fakeOptBadSet) Get() (int, bool)        { return 0, true }
+func (*fakeOptBadSet) SetAnyValue(int)        {}
+
+type fakeOptMismatchElem struct{}
+
+func (fakeOptMismatchElem) ValueType() reflect.Type { return reflect.TypeFor[string]() }
+func (fakeOptMismatchElem) Get() (int, bool)        { return 0, true }
+func (*fakeOptMismatchElem) SetAnyValue(any) Error  { return nil }
 
 type fakeL2EngineForRepo struct {
 	store L2Store

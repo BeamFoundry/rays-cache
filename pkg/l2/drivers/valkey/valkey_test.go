@@ -82,7 +82,7 @@ func (f *fakeValkeyClient) exec(cmd vk.Completed) vk.ValkeyResult {
 		return mock.Result(mock.ValkeyNil())
 	case "PTTL":
 		key := args[1]
-		if ttl, ok := f.ttls[key]; ok && ttl > 0 {
+		if ttl, ok := f.ttls[key]; ok {
 			return mock.Result(mock.ValkeyInt64(ttl))
 		}
 		return mock.Result(mock.ValkeyInt64(-1))
@@ -152,9 +152,13 @@ var _ = Describe("Valkey L2Store Driver", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(opt.IsEmpty()).To(BeTrue())
 
-		// Set with & without TTL
+		// Set with & without TTL, plus sub-millisecond positive TTL normalized to 1ms
 		Expect(store.Set(ctx, "k1", []byte("v1"), 4*time.Second)).NotTo(HaveOccurred())
 		Expect(store.Set(ctx, "k2", []byte("v2"), 0)).NotTo(HaveOccurred())
+		Expect(store.Set(ctx, "subms", []byte("vs"), 500*time.Microsecond)).NotTo(HaveOccurred())
+		Expect(fake.ttls["subms"]).To(Equal(int64(1)))
+		Expect(store.SetMany(ctx, map[string][]byte{"subms2": []byte("vs2")}, 200*time.Microsecond)).NotTo(HaveOccurred())
+		Expect(fake.ttls["subms2"]).To(Equal(int64(1)))
 
 		opt, err = store.Get(ctx, "k1")
 		Expect(err).NotTo(HaveOccurred())
@@ -177,6 +181,24 @@ var _ = Describe("Valkey L2Store Driver", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(many).To(HaveLen(2))
 		Expect(many["k3"].HasTTL).To(BeTrue())
+
+		// PTTL -2 (expired between GET and PTTL) and 0 (<1ms left) are treated as misses in Get and GetMany
+		fake.data["expiring"] = []byte("v")
+		fake.ttls["expiring"] = -2
+		optExp, err := store.Get(ctx, "expiring")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optExp.IsEmpty()).To(BeTrue())
+
+		fake.data["zero-ttl"] = []byte("v")
+		fake.ttls["zero-ttl"] = 0
+		manyExp, err := store.GetMany(ctx, []string{"expiring", "zero-ttl", "k3"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(manyExp).To(HaveLen(1))
+		Expect(manyExp).To(HaveKey("k3"))
+		delete(fake.data, "expiring")
+		delete(fake.ttls, "expiring")
+		delete(fake.data, "zero-ttl")
+		delete(fake.ttls, "zero-ttl")
 
 		// Delete (single key and multi-key cluster-safe DoMulti DEL)
 		Expect(store.Delete(ctx)).NotTo(HaveOccurred())

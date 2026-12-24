@@ -96,7 +96,7 @@ func (h *inMemoryRedisHook) execCmd(cmd goredis.Cmder) error {
 		return goredis.Nil
 	case *goredis.DurationCmd:
 		key := c.Args()[1].(string)
-		if ttl, ok := h.ttls[key]; ok && ttl > 0 {
+		if ttl, ok := h.ttls[key]; ok {
 			c.SetVal(ttl)
 		} else {
 			c.SetVal(-1)
@@ -217,6 +217,24 @@ var _ = Describe("Redis L2Store Driver", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(many).To(HaveLen(2))
 		Expect(many["k2"].HasTTL).To(BeTrue())
+
+		// PTTL -2 (expired between GET and PTTL) and 0 (<1ms left) are treated as misses in Get and GetMany
+		hook.data["expiring"] = []byte("v")
+		hook.ttls["expiring"] = -2
+		optExp, err := store.Get(ctx, "expiring")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(optExp.IsEmpty()).To(BeTrue())
+
+		hook.data["zero-ttl"] = []byte("v")
+		hook.ttls["zero-ttl"] = 0
+		manyExp, err := store.GetMany(ctx, []string{"expiring", "zero-ttl", "k2"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(manyExp).To(HaveLen(1))
+		Expect(manyExp).To(HaveKey("k2"))
+		delete(hook.data, "expiring")
+		delete(hook.ttls, "expiring")
+		delete(hook.data, "zero-ttl")
+		delete(hook.ttls, "zero-ttl")
 
 		// Delete (single key and multi-key cluster-safe pipelined DEL)
 		Expect(store.Delete(ctx)).NotTo(HaveOccurred())

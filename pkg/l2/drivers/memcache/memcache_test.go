@@ -203,11 +203,12 @@ var _ = Describe("Memcache L2Store Driver", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(genRead).To(Equal(gen2))
 
-		// Simulated LRU eviction of generation key -> fresh non-reused seed (never 0 or previous gen)
+		// Simulated LRU eviction of generation key -> fresh random non-reused seed (never 0 or previous gen)
 		delete(fake.items, encodeMemcacheKey("gen"))
 		genEvicted, err := store.GetGeneration(ctx, "gen")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(genEvicted).To(BeNumerically(">", gen2))
+		Expect(genEvicted).To(BeNumerically(">", uint64(0)))
+		Expect(genEvicted).NotTo(Equal(gen2))
 
 		// BumpGeneration on absent key initializes a fresh seed via Add
 		genFreshBump, err := store.BumpGeneration(ctx, "freshbump")

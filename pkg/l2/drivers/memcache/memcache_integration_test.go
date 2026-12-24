@@ -5,7 +5,6 @@ package memcache_test
 import (
 	"context"
 	"os"
-	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -13,11 +12,6 @@ import (
 
 	mcdriver "github.com/BeamFoundry/rays-cache/pkg/l2/drivers/memcache"
 )
-
-func TestMemcacheIntegration(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "Memcache L2 Integration Suite")
-}
 
 var _ = Describe("Memcache L2 Integration", func() {
 	It("round-trips values and generations against a live Memcached server", func() {

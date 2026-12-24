@@ -207,12 +207,18 @@ func (p *CacheConfigurationProperties) ToManagerConfig() (*cache.ManagerConfig, 
 	if err != nil {
 		return nil, err
 	}
+	if valErr := baseDefaults.Validate(); valErr != nil {
+		return nil, valErr
+	}
 	named := make(map[string]CacheConfig, len(p.caches))
 	for name := range p.caches {
 		override := p.caches[name]
 		resolved, convErr := override.toCacheConfig(&baseDefaults)
 		if convErr != nil {
 			return nil, convErr
+		}
+		if valErr := resolved.Validate(); valErr != nil {
+			return nil, valErr
 		}
 		named[name] = resolved
 	}

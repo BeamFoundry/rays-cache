@@ -10,6 +10,11 @@ import (
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
 
+const (
+	ttlBucketCoarseGranularity = 100 * time.Millisecond
+	ttlBucketFineGranularity   = 10 * time.Millisecond
+)
+
 type pendingWrite struct {
 	expiresAt  time.Time
 	fullKey    string
@@ -19,22 +24,22 @@ type pendingWrite struct {
 }
 
 type writeBehindQueue struct {
-	store     L2Store
-	clock     Clock
-	onError   func(context.Context, string, Error)
-	onFlushed func(context.Context, []string)
-	cond      *sync.Cond
-	pending   map[string]pendingWrite
-	inflight  map[string]int
-	flushCh   chan struct{}
-	stopCh    chan struct{}
-	doneCh    chan struct{}
-	order     []string
-	interval  time.Duration
-	maxBuffer int
-	batchSize int
-	mu        sync.Mutex
-	closed    bool
+	store      L2Store
+	clock      Clock
+	onError    func(context.Context, string, Error)
+	onFlushed  func(context.Context, []string)
+	pending    map[string]pendingWrite
+	inflight   map[string]int
+	inflightCh chan struct{}
+	flushCh    chan struct{}
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	order      []string
+	interval   time.Duration
+	maxBuffer  int
+	batchSize  int
+	mu         sync.Mutex
+	closed     bool
 }
 
 func newWriteBehindQueue(
@@ -45,21 +50,21 @@ func newWriteBehindQueue(
 	onFlushed func(context.Context, []string),
 ) *writeBehindQueue {
 	q := &writeBehindQueue{
-		store:     store,
-		clock:     clock,
-		onError:   onError,
-		onFlushed: onFlushed,
-		pending:   make(map[string]pendingWrite, cfg.BufferSize),
-		inflight:  make(map[string]int),
-		order:     make([]string, 0, cfg.BufferSize),
-		flushCh:   make(chan struct{}, 1),
-		stopCh:    make(chan struct{}),
-		doneCh:    make(chan struct{}),
-		interval:  cfg.FlushInterval,
-		maxBuffer: cfg.BufferSize,
-		batchSize: cfg.BatchSize,
+		store:      store,
+		clock:      clock,
+		onError:    onError,
+		onFlushed:  onFlushed,
+		pending:    make(map[string]pendingWrite, cfg.BufferSize),
+		inflight:   make(map[string]int),
+		inflightCh: make(chan struct{}),
+		order:      make([]string, 0, cfg.BufferSize),
+		flushCh:    make(chan struct{}, 1),
+		stopCh:     make(chan struct{}),
+		doneCh:     make(chan struct{}),
+		interval:   cfg.FlushInterval,
+		maxBuffer:  cfg.BufferSize,
+		batchSize:  cfg.BatchSize,
 	}
-	q.cond = sync.NewCond(&q.mu)
 	go q.run()
 	return q
 }
@@ -105,12 +110,12 @@ func (q *writeBehindQueue) Enqueue(fullKey, encodedKey string, value []byte, ttl
 	}
 }
 
-// CancelByEncoded removes any queued pending Sets for encodedKeys and waits for any
-// already-drained writes touching those keys to finish on L2 before returning, preventing
-// out-of-order write-behind flushes from resurrecting deleted keys.
-func (q *writeBehindQueue) CancelByEncoded(encodedKeys ...string) {
+// CancelByEncoded removes any queued pending Sets for encodedKeys and waits (respecting ctx)
+// for any already-drained writes touching those keys to finish on L2 before returning,
+// preventing out-of-order write-behind flushes from resurrecting deleted keys.
+func (q *writeBehindQueue) CancelByEncoded(ctx context.Context, encodedKeys ...string) Error {
 	if len(encodedKeys) == 0 {
-		return
+		return nil
 	}
 	targets := make(map[string]struct{}, len(encodedKeys))
 	for _, ek := range encodedKeys {
@@ -118,8 +123,6 @@ func (q *writeBehindQueue) CancelByEncoded(encodedKeys ...string) {
 	}
 
 	q.mu.Lock()
-	defer q.mu.Unlock()
-
 	q.order = slices.DeleteFunc(q.order, func(fk string) bool {
 		pw := q.pending[fk]
 		if _, match := targets[pw.encodedKey]; match {
@@ -130,8 +133,17 @@ func (q *writeBehindQueue) CancelByEncoded(encodedKeys ...string) {
 	})
 
 	for q.hasInflightLocked(targets) {
-		q.cond.Wait()
+		waitCh := q.inflightCh
+		q.mu.Unlock()
+		select {
+		case <-waitCh:
+			q.mu.Lock()
+		case <-ctx.Done():
+			return NewCacheWrappedError(CacheErrorName, ctx.Err())
+		}
 	}
+	q.mu.Unlock()
+	return nil
 }
 
 func (q *writeBehindQueue) hasInflightLocked(targets map[string]struct{}) bool {
@@ -143,16 +155,24 @@ func (q *writeBehindQueue) hasInflightLocked(targets map[string]struct{}) bool {
 	return false
 }
 
-// CancelAll discards all queued pending Sets and waits for any in-flight L2 batch
-// to complete (invoked prior to synchronous L2 Clear).
-func (q *writeBehindQueue) CancelAll() {
+// CancelAll discards all queued pending Sets and waits (respecting ctx) for any in-flight
+// L2 batch to complete (invoked prior to synchronous L2 Clear).
+func (q *writeBehindQueue) CancelAll(ctx context.Context) Error {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	clear(q.pending)
 	q.order = q.order[:0]
 	for len(q.inflight) > 0 {
-		q.cond.Wait()
+		waitCh := q.inflightCh
+		q.mu.Unlock()
+		select {
+		case <-waitCh:
+			q.mu.Lock()
+		case <-ctx.Done():
+			return NewCacheWrappedError(CacheErrorName, ctx.Err())
+		}
 	}
+	q.mu.Unlock()
+	return nil
 }
 
 // Flush synchronously writes all currently buffered entries to L2.
@@ -162,8 +182,18 @@ func (q *writeBehindQueue) Flush(ctx context.Context) {
 		if len(batch) == 0 {
 			return
 		}
-		q.flushBatch(ctx, batch)
+		flushedKeys, errs := q.flushBatch(ctx, batch)
+		// Release in-flight tracking BEFORE invoking callbacks so synchronous
+		// invalidation subscribers cannot deadlock waiting on this batch.
 		q.finishBatch(batch)
+		for _, err := range errs {
+			if q.onError != nil {
+				q.onError(ctx, "", err)
+			}
+		}
+		if len(flushedKeys) > 0 && q.onFlushed != nil {
+			q.onFlushed(ctx, flushedKeys)
+		}
 	}
 }
 
@@ -226,11 +256,22 @@ func (q *writeBehindQueue) finishBatch(batch []pendingWrite) {
 			delete(q.inflight, item.encodedKey)
 		}
 	}
-	q.cond.Broadcast()
+	close(q.inflightCh)
+	q.inflightCh = make(chan struct{})
 	q.mu.Unlock()
 }
 
-func (q *writeBehindQueue) flushBatch(ctx context.Context, batch []pendingWrite) {
+func bucketRemainingTTL(rem time.Duration) time.Duration {
+	if rem >= time.Second {
+		return rem - rem%ttlBucketCoarseGranularity
+	}
+	if rem >= ttlBucketFineGranularity {
+		return rem - rem%ttlBucketFineGranularity
+	}
+	return rem
+}
+
+func (q *writeBehindQueue) flushBatch(ctx context.Context, batch []pendingWrite) (flushedKeys []string, errs []Error) {
 	type ttlBucket struct {
 		entries     map[string][]byte
 		encodedSeen map[string]struct{}
@@ -245,6 +286,7 @@ func (q *writeBehindQueue) flushBatch(ctx context.Context, batch []pendingWrite)
 			if rem <= 0 {
 				continue
 			}
+			rem = bucketRemainingTTL(rem)
 		}
 		bucket := byTTL[rem]
 		if bucket == nil {
@@ -262,15 +304,18 @@ func (q *writeBehindQueue) flushBatch(ctx context.Context, batch []pendingWrite)
 			}
 		}
 	}
+	flushedSeen := make(map[string]struct{})
 	for ttl, bucket := range byTTL {
 		if err := q.store.SetMany(ctx, bucket.entries, ttl); err != nil {
-			if q.onError != nil {
-				q.onError(ctx, "", err)
-			}
+			errs = append(errs, err)
 			continue
 		}
-		if len(bucket.notifyKeys) > 0 && q.onFlushed != nil {
-			q.onFlushed(ctx, bucket.notifyKeys)
+		for _, ek := range bucket.notifyKeys {
+			if _, dup := flushedSeen[ek]; !dup {
+				flushedSeen[ek] = struct{}{}
+				flushedKeys = append(flushedKeys, ek)
+			}
 		}
 	}
+	return flushedKeys, errs
 }

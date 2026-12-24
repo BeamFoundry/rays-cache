@@ -150,7 +150,12 @@ func (s *Store) Get(ctx context.Context, key string) (Optional[L2Entry], Error) 
 		return OptionalEmpty[L2Entry](), nil
 	}
 	entry := L2Entry{Value: val}
-	if ttl, ttlErr := pttlCmd.Result(); ttlErr == nil && ttl > 0 {
+	ttl, ttlErr := pttlCmd.Result()
+	if ttlErr == nil && ttl <= 0 && ttl != -1 {
+		// -2: key expired between GET and PTTL; 0: <1ms left. Treat as miss rather than persistent.
+		return OptionalEmpty[L2Entry](), nil
+	}
+	if ttlErr == nil && ttl > 0 {
 		entry.TTL = ttl
 		entry.HasTTL = true
 	}
@@ -183,7 +188,11 @@ func (s *Store) GetMany(ctx context.Context, keys []string) (map[string]L2Entry,
 			return nil, NewCacheWrappedError(CacheL2ErrorName, err, "store", s.name, "key", k)
 		}
 		entry := L2Entry{Value: val}
-		if ttl, ttlErr := ttlCmds[i].Result(); ttlErr == nil && ttl > 0 {
+		ttl, ttlErr := ttlCmds[i].Result()
+		if ttlErr == nil && ttl <= 0 && ttl != -1 {
+			continue
+		}
+		if ttlErr == nil && ttl > 0 {
 			entry.TTL = ttl
 			entry.HasTTL = true
 		}

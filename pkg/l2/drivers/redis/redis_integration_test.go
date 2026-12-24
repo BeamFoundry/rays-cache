@@ -5,7 +5,6 @@ package redis_test
 import (
 	"context"
 	"os"
-	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -14,11 +13,6 @@ import (
 
 	redisdriver "github.com/BeamFoundry/rays-cache/pkg/l2/drivers/redis"
 )
-
-func TestRedisIntegration(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "Redis L2 Integration Suite")
-}
 
 var _ = Describe("Redis L2 Integration", func() {
 	It("round-trips values, TTL, and generations against a live Redis server", func() {

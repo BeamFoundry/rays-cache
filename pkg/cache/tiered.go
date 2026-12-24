@@ -169,7 +169,8 @@ func NewCache[K comparable, V any](name string, opts ...CacheOption[K, V]) (Cach
 
 func (c *TieredCache[K, V]) Name() string { return c.name }
 
-func (c *TieredCache[K, V]) hasL2() bool { return c.l2 != nil }
+// HasL2 reports whether this cache is backed by a configured [L2Store].
+func (c *TieredCache[K, V]) HasL2() bool { return c.l2 != nil }
 
 func (c *TieredCache[K, V]) fenceStripe(encodedKey string) *atomic.Uint64 {
 	return &c.keyFence[hashEncodedKey(encodedKey)&(fenceStripes-1)]
@@ -331,7 +332,9 @@ func (c *TieredCache[K, V]) Clear(ctx context.Context) Error {
 	c.bumpClearFence()
 	c.l1.clear()
 	if c.wb != nil {
-		c.wb.CancelAll()
+		if err := c.wb.CancelAll(ctx); err != nil {
+			return err
+		}
 	}
 	if c.l2 != nil {
 		gen, err := c.l2.BumpGeneration(ctx, c.genKey())
@@ -345,6 +348,10 @@ func (c *TieredCache[K, V]) Clear(ctx context.Context) Error {
 			c.gen = gen
 			c.genFetchedAt = c.clock.Now()
 			c.genMu.Unlock()
+			// Fence and clear L1 again after L2 generation bump so readers that
+			// fetched from the previous L2 generation cannot backfill stale data.
+			c.bumpClearFence()
+			c.l1.clear()
 		}
 	}
 	c.stats.clears.Add(1)
@@ -564,6 +571,9 @@ func (c *TieredCache[K, V]) ApplyRemoteInvalidation(ctx context.Context, event *
 	if event.InstanceID != "" && event.InstanceID == c.instanceID {
 		return nil
 	}
+	if event.KeyPrefix != "" && event.KeyPrefix != c.keyPrefix {
+		return nil
+	}
 	if event.CacheName != "" && event.CacheName != c.name {
 		return nil
 	}
@@ -573,7 +583,9 @@ func (c *TieredCache[K, V]) ApplyRemoteInvalidation(ctx context.Context, event *
 		c.bumpClearFence()
 		c.l1.clear()
 		if c.wb != nil {
-			c.wb.CancelAll()
+			if err := c.wb.CancelAll(ctx); err != nil {
+				return err
+			}
 		}
 		c.genMu.Lock()
 		c.genEpoch++
@@ -583,8 +595,12 @@ func (c *TieredCache[K, V]) ApplyRemoteInvalidation(ctx context.Context, event *
 		c.emitClear(ctx, CacheTiers.L1, event.Reason)
 	case InvalidationActions.DELETE:
 		c.bumpKeyFence(event.Keys...)
-		if c.wb != nil {
-			c.wb.CancelByEncoded(event.Keys...)
+		// Only cancel local write-behind on explicit DELETE events; L1-only EVICTION/EXPIRED
+		// and peer WRITE notifications must not discard local L2 writes.
+		if c.wb != nil && event.Reason == InvalidationReasons.DELETE {
+			if err := c.wb.CancelByEncoded(ctx, event.Keys...); err != nil {
+				return err
+			}
 		}
 		for _, ek := range event.Keys {
 			c.l1.deleteByEncoded(ek)
@@ -836,7 +852,9 @@ func (c *TieredCache[K, V]) writeL2(
 
 func (c *TieredCache[K, V]) finishDelete(ctx context.Context, encodedKeys []string) Error {
 	if c.wb != nil {
-		c.wb.CancelByEncoded(encodedKeys...)
+		if err := c.wb.CancelByEncoded(ctx, encodedKeys...); err != nil {
+			return err
+		}
 	}
 	if c.l2 != nil {
 		gen, err := c.currentGeneration(ctx)
@@ -853,6 +871,12 @@ func (c *TieredCache[K, V]) finishDelete(ctx context.Context, encodedKeys []stri
 				if handleErr := c.handleL2Error(ctx, "", delErr); handleErr != nil {
 					return handleErr
 				}
+			}
+			// Fence and evict L1 again after L2 delete completes so readers that
+			// fetched from L2 before deletion cannot repopulate L1.
+			c.bumpKeyFence(encodedKeys...)
+			for _, ek := range encodedKeys {
+				c.l1.deleteByEncoded(ek)
 			}
 		}
 	}
@@ -1104,6 +1128,7 @@ func (c *TieredCache[K, V]) publishInvalidation(
 	event := &InvalidationEvent{
 		Timestamp:  c.clock.Now(),
 		InstanceID: c.instanceID,
+		KeyPrefix:  c.keyPrefix,
 		CacheName:  c.name,
 		Keys:       keys,
 		Action:     action,

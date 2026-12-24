@@ -4,6 +4,7 @@ go 1.27.2
 
 require (
 	github.com/BeamFoundry/rays v0.6.0-rc.2
+	github.com/BeamFoundry/rays-cache v0.0.0-20261224121638-70a4604465c9 // x-release-please-version
 	github.com/onsi/ginkgo/v2 v2.40.2
 	github.com/onsi/gomega v1.47.4
 	go.opentelemetry.io/otel v1.47.0

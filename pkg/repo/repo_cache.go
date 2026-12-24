@@ -335,6 +335,26 @@ func (r *RepositoryCache[T, K]) queryCacheFor(fieldMeta *FieldCacheMetadata) (Ca
 	return qc, nil
 }
 
+func (r *RepositoryCache[T, K]) evictQueryKey(
+	ctx context.Context,
+	fieldMeta *FieldCacheMetadata,
+	primary Cache[string, any],
+	cacheKey string,
+) Error {
+	firstErr := primary.Delete(ctx, cacheKey)
+	if fieldMeta.Name == "" && fieldMeta.Region == "" && !r.meta.L1Only {
+		r.queryCacheMu.RLock()
+		l1QC, ok := r.queryCaches[r.meta.QueryRegion+".l1"]
+		r.queryCacheMu.RUnlock()
+		if ok && l1QC != primary {
+			if err := l1QC.Delete(ctx, cacheKey); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
 func (r *RepositoryCache[T, K]) currentContext() context.Context {
 	if r.txManager != nil {
 		if ctx := r.txManager.GetContext(); ctx != nil {
