@@ -267,6 +267,10 @@ linters:
         linters:
           - errcheck
           - revive
+      - path: ^pkg/(contrib/otel|l2/drivers/[^/]+)/go\.mod$
+        text: '^local replacement are not allowed: github\.com/BeamFoundry/rays-cache$'
+        linters:
+          - gomoddirectives
     paths:
       - _msgp\.go
       - _msgp_test\.go
