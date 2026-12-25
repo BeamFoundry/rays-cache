@@ -18,7 +18,7 @@
 // This project organizes its code into the following packages:
 //
 //   - [github.com/BeamFoundry/rays-cache/pkg/core]: Generic [Cache], [CacheManager], [EvictionPolicy], [L2Store], [Codec], [CacheEventListener], and [InvalidationBus] contracts.
-//   - [github.com/BeamFoundry/rays-cache/pkg/eviction]: Built-in L1 eviction policies (SIEVE, FIFO, LIFO, Random, LRU, MRU, TLRU) and custom policy registry.
+//   - [github.com/BeamFoundry/rays-cache/pkg/eviction]: 17 built-in L1 eviction policies (SIEVE, FIFO, LIFO, Random, LRU, MRU, TLRU, CLOCK, CLOCK-Pro, LFU, LFUDA, SLRU, 2Q, ARC, CAR, W-TinyLFU, S3-FIFO) and custom policy registry.
 //   - [github.com/BeamFoundry/rays-cache/pkg/codec]: JSON, Gob, Msgpack, CBOR codecs and optional GZIP compression.
 //   - [github.com/BeamFoundry/rays-cache/pkg/cache]: Tiered L1+L2 cache, sharded L1 store, singleflight, write-behind, value cloning, [DefaultCacheManager], and [CacheRef].
 //   - [github.com/BeamFoundry/rays-cache/pkg/repo]: Reflection and `@:"Cache{...}"` tag-driven repository caching and Rays transaction enlistment.

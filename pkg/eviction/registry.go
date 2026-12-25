@@ -74,6 +74,26 @@ func New[K comparable](policyType EvictionPolicyType, customName string, capacit
 		return NewMRU[K](capacity), nil
 	case EvictionPolicies.TLRU:
 		return NewTLRU[K](capacity, clock), nil
+	case EvictionPolicies.CLOCK:
+		return NewClock[K](capacity), nil
+	case EvictionPolicies.CLOCK_PRO:
+		return NewClockPro[K](capacity), nil
+	case EvictionPolicies.LFU:
+		return NewLFU[K](capacity), nil
+	case EvictionPolicies.LFUDA:
+		return NewLFUDA[K](capacity), nil
+	case EvictionPolicies.SLRU:
+		return NewSLRU[K](capacity), nil
+	case EvictionPolicies.TWO_Q:
+		return NewTwoQ[K](capacity), nil
+	case EvictionPolicies.ARC:
+		return NewARC[K](capacity), nil
+	case EvictionPolicies.CAR:
+		return NewCAR[K](capacity), nil
+	case EvictionPolicies.W_TINYLFU:
+		return NewWTinyLFU[K](capacity), nil
+	case EvictionPolicies.S3_FIFO:
+		return NewS3FIFO[K](capacity), nil
 	default:
 		return NewSIEVE[K](capacity), nil
 	}

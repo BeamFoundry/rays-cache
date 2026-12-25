@@ -1,7 +1,7 @@
 github.com/BeamFoundry/rays v0.6.0-rc.2 h1:Ky1B99D2vzQrEiaUFcQH0fT2bED+A7M4eBdhzQ/DjCQ=
 github.com/BeamFoundry/rays v0.6.0-rc.2/go.mod h1:ufI7qnXKahVtze+etov3wERji1jpZmVS9ZMx/n1e5I4=
-github.com/BeamFoundry/rays-cache v0.0.0-20261224121638-70a4604465c9 h1:0+F2sbZJ+v/4wxVDpiftuUrLrxsFV/rN9Lh63rl8B5o=
-github.com/BeamFoundry/rays-cache v0.0.0-20261224121638-70a4604465c9/go.mod h1:COiNPKTKWv3HJbTeRyGZGFEziTxyxmn9OM8T3xvqLgU=
+github.com/BeamFoundry/rays-cache v0.0.0-20261224171842-a920c3ee8da7 h1:uE4qSOAGETry8DuSGgc83LrfXNeJ1y+Q8R/oc8dU+YA=
+github.com/BeamFoundry/rays-cache v0.0.0-20261224171842-a920c3ee8da7/go.mod h1:COiNPKTKWv3HJbTeRyGZGFEziTxyxmn9OM8T3xvqLgU=
 github.com/Masterminds/semver/v3 v3.5.0 h1:kQceYJfbupGfZOKZQg0kou0DgAKhzDg2NZPAwZ/2OOE=
 github.com/Masterminds/semver/v3 v3.5.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
 github.com/bsm/ginkgo/v2 v2.12.0 h1:Ny8MWAHyOepLGlLKYmXG4IEkioBysk6GpaRTLC8zwWs=
