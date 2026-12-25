@@ -159,7 +159,7 @@ rays:
 
 ### Operational Notes
 - **Key Safety**: Keys longer than 250 bytes or containing whitespace/control characters are deterministically hashed (`mc:sha256:<hex>`) consistently across all operations.
-- **Expiration**: Relative TTLs up to 30 days are passed as seconds; longer TTLs are converted to bounded Unix timestamps per the Memcached protocol.
+- **Expiration**: Relative TTLs up to 30 days are passed as seconds; longer TTLs are converted to bounded Unix timestamps per the Memcached protocol. Because Memcached's `GET` protocol does not return a key's remaining TTL, L1 backfill clamping does not apply to Memcached — a value backfilled shortly before L2 expiry stays in L1 for the configured L1 TTL and can outlive the L2 entry.
 - **Generation Recovery**: When a generation key is missing/evicted in Memcached, the driver atomically seeds a fresh random 60-bit non-zero generation via `Add` so surviving entries from a previous generation are not re-exposed under generation `0`.
 
 ---

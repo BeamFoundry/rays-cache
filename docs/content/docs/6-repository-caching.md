@@ -47,7 +47,7 @@ Configures caching for a query function field:
 - `ttl=<duration>` — per-query TTL override (e.g. `ttl=2m`)
 - `tti=<duration>` — per-query TTI override
 - `cacheNil=true|false` (or bare `cacheNil`) — cache `nil` / `OptionalEmpty` misses
-- `l1Only=true|false` (or bare `l1Only`) — store this query strictly in L1 (isolated into its own `.l1` region so it never reads or writes L2)
+- `l1Only=true|false` (or bare `l1Only`) — store this query strictly in L1. When no explicit `region` (or `name`) is specified on a repository that uses L2, the query is automatically isolated into a dedicated `<QueryRegion>.l1` region; if an explicit `region` is specified, that region is used as-is and initialization returns an incompatibility error if that region already has L2 enabled (use a distinct region name for explicitly named L1-only queries).
 - `region=<name>` — custom query cache region name
 - `key=<name>` — logical key prefix (defaults to the Go field name)
 - `bypassTx=true|false` (or bare `bypassTx`) — bypass transaction read-skipping for this field
@@ -58,7 +58,7 @@ Disables caching for this field; calls always execute directly against the datab
 
 ### `@:"CacheEvict{...}"`
 Turns the method into an eviction trigger (runs the underlying function first, then evicts if no error was returned):
-- `key=<targetFieldKey>` — evicts the specific entry matching the target query key + call arguments (covering both standard and `.l1` query regions)
+- `key=<targetFieldKey>` — evicts the specific entry matching the target query key + call arguments. When no explicit `region` (or `name`) is supplied, eviction targets both the default query region and its implicit `.l1` region; when an explicit `region` is supplied (e.g. `region=users.queries`), eviction is limited to that region.
 - `region=<name>` — target query region for key-targeted eviction (ignored when `all=true`)
 - `all=true` (or bare `all`) — always invokes `InvalidateAll`, clearing the entity cache and every linked query cache (even if `region` is also specified)
 - `bypassTx=true|false` — execute eviction immediately even during an active transaction

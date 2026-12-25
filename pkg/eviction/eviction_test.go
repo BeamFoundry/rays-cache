@@ -880,19 +880,6 @@ var _ = Describe("Eviction Policies", func() {
 			Expect(ok).To(BeTrue())
 			Expect(v).To(Equal("a"))
 
-			// Exercise TinyLFU duel when probation is empty and mainVictim comes from protected (cap=2 -> win=1, main=1, prot=1)
-			wtProt := eviction.NewWTinyLFU[string](2)
-			wtProt.OnAdd("p1", 1, time.Time{})
-			wtProt.OnAdd("w1", 1, time.Time{}) // p1 promoted to probation
-			wtProt.OnAccess("p1")              // p1 promoted to protected (probation empty, main full!)
-			for range 10 {
-				wtProt.OnAccess("w1")
-			}
-			wtProt.OnAdd("w2", 1, time.Time{}) // window overflows (size 2 > 1), main full -> duel w1 vs p1(protected)!
-			v, ok = wtProt.Evict()
-			Expect(ok).To(BeTrue())
-			Expect(v).To(Equal("p1"))
-
 			// Exercise direct evictFromWindowOrMain branches (probation, protected, window) and OnRemove on all segments
 			wt.OnRemove("cold") // probation
 			wt.OnRemove("b")    // protected

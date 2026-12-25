@@ -123,6 +123,6 @@ When multiple application instances each maintain a local L1 cache in front of a
 4. Incoming events with `event.InstanceID == manager.InstanceID()` are ignored to prevent self-echo loops.
 5. Each target `TieredCache` checks `event.KeyPrefix` before applying the invalidation:
    - `DELETE` evicts the encoded keys from L1 (and cancels queued write-behind writes for delete reasons, preserving L1-only eviction for `EVICTION`/`EXPIRED` reasons) without rebroadcasting.
-   - `CLEAR` clears L1, advances the local load fence, and resets the cached L2 generation so the next read fetches the new generation.
+   - `CLEAR` clears L1, advances the local load fence, and resets the cached L2 generation so the next L2 read fetches the new generation. When `WRITE_BEHIND` is enabled, a remote `CLEAR` also discards pending local writes and waits for in-flight batches so discarded writes do not reach L2.
 
 > **Roadmap (Part 2):** A dedicated Rays messaging adapter implementing `InvalidationBus` will be provided once the Rays messaging project is released, enabling zero-code cross-instance L1 invalidation over Kafka, NATS, Redis Pub/Sub, RabbitMQ, or any Rays messaging transport.

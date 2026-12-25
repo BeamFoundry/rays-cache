@@ -13,10 +13,10 @@ Rays Cache ships with **17 built-in L1 eviction policies** in `github.com/BeamFo
 | :--- | :--- | :--- | :--- | :--- |
 | **SIEVE** *(default)* | `EvictionPolicies.SIEVE` | `SIEVE` | O(1), no list move | General-purpose web/DB workloads; great hit ratio with minimal contention (NSDI'24) |
 | **S3-FIFO** | `EvictionPolicies.S3_FIFO` | `S3_FIFO`, `S3-FIFO` | O(1), 2-bit counter | One-hit-wonder & scan-heavy workloads; zero list reordering on hit (SOSP'23) |
-| **W-TinyLFU** | `EvictionPolicies.W_TINYLFU` | `W_TINYLFU`, `W-TINYLFU` | O(1) + 4-row sketch | Skewed Zipfian workloads needing frequency admission filtering + recency window |
+| **W-TinyLFU** | `EvictionPolicies.W_TINYLFU` | `W_TINYLFU`, `W-TINYLFU` | Amortized O(1) + 4-row sketch | Skewed Zipfian workloads needing frequency admission filtering + recency window (periodic aging scans all 4 sketch rows) |
 | **LRU** | `EvictionPolicies.LRU` | `LRU` | O(1) list move | Classic temporal-locality workloads |
 | **MRU** | `EvictionPolicies.MRU` | `MRU` | O(1) list move | Cyclic scans larger than cache capacity |
-| **TLRU** | `EvictionPolicies.TLRU` | `TLRU` | O(1) | Evicting already-expired entries first, falling back to LRU when none have expired yet |
+| **TLRU** | `EvictionPolicies.TLRU` | `TLRU` | O(1) (O(log N) with TTI) | Evicting already-expired entries first, falling back to LRU when none have expired yet (hits call `heap.Fix` when TTI is enabled) |
 | **FIFO** | `EvictionPolicies.FIFO` | `FIFO` | O(1) no-op | Ultra-simple queue semantics; zero hit overhead |
 | **LIFO** | `EvictionPolicies.LIFO` | `LIFO` | O(1) no-op | Stack-like temporary buffers |
 | **Random** | `EvictionPolicies.RANDOM` | `RANDOM` | O(1) no-op | Uniform random access patterns where metadata overhead provides no gain |

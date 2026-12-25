@@ -135,6 +135,9 @@ c, err := cache.NewCache[string, *User](
         CloneMode:  CloneModes.AUTO,
     }),
 )
+if err != nil {
+    return err
+}
 defer c.Close()
 ```
 
@@ -178,13 +181,13 @@ type UserRepository struct {
 ```
 
 - **Entity methods (`FindById`, `ExistsById`, `Save`, `SaveAll`, `Delete`, `DeleteById`)** are coordinated via `repo.RepositoryCache[T, K]`, keeping the entity cache and linked query regions consistent.
-- **Derived queries** are wrapped via `rc.WrapQueryFunc(fieldName, fieldMeta, baseFn)` (dynamic query-func arguments and `Stream[T]` results automatically bypass caching).
+- **Derived queries** are wrapped via `rc.WrapQueryFunc(&field, baseFn)` (dynamic query-func arguments and `Stream[T]` results automatically bypass caching).
 - **Transaction awareness (`TxAware:"true"`, default):** Inside an active Rays transaction, cache reads bypass to the database and cache writes/invalidations are queued and applied only on commit (and discarded on rollback).
 
 ## Testing Utilities (`pkg/testing`)
 
 `github.com/BeamFoundry/rays-cache/pkg/testing` provides deterministic test doubles:
-- `FakeClock` — manually advance time to test TTL, TTI, jitter, and janitor sweeps without sleeps.
+- `FakeClock` — manually advance time for deterministic TTL, TTI, and jitter assertions. Note that `FakeClock` does not drive the background janitor's real `time.Ticker`: call `SweepExpired(ctx)` directly for sleep-free expiration tests, or wait on the real ticker when testing automatic janitor sweeps.
 - `FakeL2Store` — in-memory `L2Store` with TTL reporting and per-operation error injection.
 - `RecordingInvalidationBus` — captures published `InvalidationEvent`s and optionally fans them out across peer managers.
 - `RecordingEventListener` — records every `CacheEvent` for assertions.
