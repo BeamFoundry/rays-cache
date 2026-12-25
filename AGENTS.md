@@ -161,8 +161,8 @@ Designed to be embedded by `rays-orm` and `rays-data-mongo`:
   - Guarantees single execution of `baseFn` across cancellation fallbacks and propagates original query panics to all joined singleflight callers.
 - **Transactions (`CacheTransactionProvider`)**:
   - Bypasses cache reads while `txManager.IsActive()`.
-  - Enlists into `TransactionManager`, defers cache updates to `Commit()`, discards on `Rollback()`, and logs deferred cache errors without turning a committed DB transaction into a commit failure.
-  - **Roadmap TODO**: Migrate publication from `Commit()` to `TransactionManager.AfterCommit` once implemented in `github.com/BeamFoundry/rays`.
+  - Registers deferred cache mutations/invalidations via `TransactionManager.AfterCommit`, so cache updates execute in FIFO order strictly after every enlisted backing `TransactionProvider` has committed and ended, and are automatically discarded on rollback or failure.
+  - Reports deferred cache errors via the installed error handler (or `TransactionManager`'s post-commit hook logger when no handler is set) without turning a committed DB transaction into a commit failure.
 
 ---
 

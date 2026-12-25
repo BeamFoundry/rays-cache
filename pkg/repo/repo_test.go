@@ -796,33 +796,69 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			_, err = rc.WrapQueryFunc(&fNewEv, func([]reflect.Value) []reflect.Value { return nil })
 			Expect(err).To(HaveOccurred())
 
-			// CacheTransactionProvider unit edge cases
-			enlistErrMgr := &errEnlistTxManager{TransactionManager: txMgr, enlistErr: boom}
-			p := repo.NewCacheTransactionProvider(enlistErrMgr)
-			Expect(p.Error()).To(Succeed())
-			Expect(p.Commit()).NotTo(HaveOccurred()) // inactive commit is no-op
-			Expect(p.Start()).NotTo(HaveOccurred())
-			p.SetError(boom)
-			Expect(p.Error()).To(Equal(boom))
-			p.End()
+			// CacheTransactionProvider unit edge cases with TransactionManager.AfterCommit
+			afterCommitErrMgr := &errAfterCommitTxManager{TransactionManager: txMgr, afterCommitErr: boom}
+			p := repo.NewCacheTransactionProvider(afterCommitErrMgr)
 
-			// Enlist error propagates from DeferOrRun
+			// AfterCommit registration error propagates from DeferOrRun
 			Expect(txMgr.Start()).NotTo(HaveOccurred())
-			Expect(p.DeferOrRun(ctx, true, func(context.Context) Error { return nil })).To(HaveOccurred())
+			Expect(p.DeferOrRun(ctx, true, func(context.Context) Error { return nil })).To(Equal(boom))
 			txMgr.End()
 
-			// Commit reports deferred op error via handler and Error() without failing DB transaction commit
+			// AfterCommit reports deferred op error via handler without failing DB transaction commit
 			var reportedErr Error
 			p2 := repo.NewCacheTransactionProvider(txMgr)
 			p2.SetErrorHandler(func(_ context.Context, e Error) {
 				reportedErr = e
 			})
-			Expect(txMgr.Start()).NotTo(HaveOccurred())
-			Expect(p2.DeferOrRun(ctx, true, func(context.Context) Error { return boom })).NotTo(HaveOccurred())
-			Expect(p2.Commit()).NotTo(HaveOccurred())
-			Expect(p2.Error()).To(Equal(boom))
+			Expect(txMgr.Transactional(func() Error {
+				return p2.DeferOrRun(ctx, true, func(context.Context) Error { return boom })
+			})).NotTo(HaveOccurred())
 			Expect(reportedErr).To(Equal(boom))
-			txMgr.End()
+
+			// Without an error handler, AfterCommit returns the error to TransactionManager's hook logger without failing commit
+			pNoHandler := repo.NewCacheTransactionProvider(txMgr)
+			Expect(txMgr.Transactional(func() Error {
+				return pNoHandler.DeferOrRun(ctx, true, func(context.Context) Error { return boom })
+			})).NotTo(HaveOccurred())
+
+			// Multi-provider ordering: cache publication runs strictly after ALL enlisted DB providers commit & end,
+			// with IsActive() == false; if a later DB provider fails to commit, cache updates are discarded.
+			var events []string
+			db1 := &mockDBTxProvider{name: "db1", events: &events}
+			db2 := &mockDBTxProvider{name: "db2", events: &events}
+			var activeDuringCacheOp bool
+			pOrder := repo.NewCacheTransactionProvider(txMgr)
+			Expect(txMgr.Transactional(func() Error {
+				Expect(txMgr.Enlist(db1)).NotTo(HaveOccurred())
+				Expect(pOrder.DeferOrRun(ctx, true, func(context.Context) Error {
+					activeDuringCacheOp = txMgr.IsActive()
+					events = append(events, "cache:afterCommit")
+					return nil
+				})).NotTo(HaveOccurred())
+				Expect(txMgr.Enlist(db2)).NotTo(HaveOccurred())
+				return nil
+			})).NotTo(HaveOccurred())
+			Expect(activeDuringCacheOp).To(BeFalse())
+			Expect(events).To(Equal([]string{
+				"db1:commit", "db2:commit",
+				"db2:end", "db1:end",
+				"cache:afterCommit",
+			}))
+
+			// If db2 fails to commit after db1 committed, queued AfterCommit cache updates MUST NOT run
+			events = nil
+			db2.commitErr = boom
+			Expect(txMgr.Transactional(func() Error {
+				Expect(txMgr.Enlist(db1)).NotTo(HaveOccurred())
+				Expect(pOrder.DeferOrRun(ctx, true, func(context.Context) Error {
+					events = append(events, "cache:mustNotRun")
+					return nil
+				})).NotTo(HaveOccurred())
+				Expect(txMgr.Enlist(db2)).NotTo(HaveOccurred())
+				return nil
+			})).To(Equal(boom))
+			Expect(events).NotTo(ContainElement("cache:mustNotRun"))
 		})
 
 		It("round-trips typed L2 queries, isolates l1Only fields, captures tx snapshots, and invalidates queries on entity failure", func() {
@@ -1163,9 +1199,28 @@ type fakeL2EngineForRepo struct {
 
 func (e *fakeL2EngineForRepo) Store(_ string) (L2Store, Error) { return e.store, nil }
 
-type errEnlistTxManager struct {
+type errAfterCommitTxManager struct {
 	TransactionManager
-	enlistErr Error
+	afterCommitErr Error
 }
 
-func (m *errEnlistTxManager) Enlist(_ TransactionProvider) Error { return m.enlistErr }
+func (m *errAfterCommitTxManager) AfterCommit(_ func() Error) Error { return m.afterCommitErr }
+
+type mockDBTxProvider struct {
+	commitErr Error
+	events    *[]string
+	name      string
+}
+
+func (m *mockDBTxProvider) Start() Error { return nil }
+func (m *mockDBTxProvider) Commit() Error {
+	if m.commitErr != nil {
+		return m.commitErr
+	}
+	*m.events = append(*m.events, m.name+":commit")
+	return nil
+}
+func (m *mockDBTxProvider) Rollback() Error { return nil }
+func (m *mockDBTxProvider) End()            { *m.events = append(*m.events, m.name+":end") }
+func (m *mockDBTxProvider) SetError(Error)  {}
+func (m *mockDBTxProvider) Error() Error    { return nil }

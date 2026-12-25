@@ -112,8 +112,6 @@ Built-in safety rules in `WrapQueryFunc`:
 
 When `TxAware:"true"` (the default) and a Rays `TransactionManager` is active on the current goroutine:
 1. **Reads (`FindById`, `ExistsById`, cached queries)** bypass the cache and hit the database directly so transactional isolation (read-your-own-writes, snapshot isolation) is preserved.
-2. **Writes & Evictions (`Save`, `SaveAll`, `Delete`, `DeleteById`, `@:"CacheEvict"`)** capture immutable snapshots/IDs and enlist `CacheTransactionProvider` into `TransactionManager`:
-   - On **Commit**: queued cache updates and query invalidations execute. If a post-commit cache operation fails, `Commit()` still returns `nil` (so an already-committed database transaction is never turned into a commit error), records the error on the provider, and logs it via the installed repository error handler when the `CacheManager` has a logger configured (without a logger, the failure is not logged).
-   - On **Rollback**: all queued cache operations are discarded so rolled-back mutations never pollute the cache.
-
-> **Roadmap Note:** Once `TransactionManager.AfterCommit` is added to `github.com/BeamFoundry/rays`, `CacheTransactionProvider` will migrate deferred publication to `AfterCommit` so multi-provider transactions publish cache updates strictly after every backing database provider has committed.
+2. **Writes & Evictions (`Save`, `SaveAll`, `Delete`, `DeleteById`, `@:"CacheEvict"`)** capture immutable snapshots/IDs and register post-commit callbacks via `TransactionManager.AfterCommit`:
+   - On **Commit**: queued cache updates and query invalidations execute in FIFO order **strictly after** every enlisted backing database `TransactionProvider` has committed and ended (with `txManager.IsActive() == false` and request context preserved). If a post-commit cache operation fails, the database transaction remains committed and the failure is reported via the installed repository error handler when the `CacheManager` has a logger configured (without a logger, the failure is not logged).
+   - On **Rollback / Failure**: all queued `AfterCommit` cache callbacks are automatically discarded so rolled-back mutations never pollute the cache.
