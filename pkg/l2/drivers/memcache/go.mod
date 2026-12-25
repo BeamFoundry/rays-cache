@@ -4,7 +4,7 @@ go 1.27.2
 
 require (
 	github.com/BeamFoundry/rays v0.6.0-rc.2
-	github.com/BeamFoundry/rays-cache v0.0.0-20261224171842-a920c3ee8da7 // x-release-please-version
+	github.com/BeamFoundry/rays-cache v1.0.0-a920c3ee8da7 // x-release-please-version
 	github.com/bradfitz/gomemcache v0.0.0-20260422231931-4d751bb6e37c
 	github.com/onsi/ginkgo/v2 v2.40.2
 	github.com/onsi/gomega v1.47.4
