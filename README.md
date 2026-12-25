@@ -187,7 +187,7 @@ type UserRepository struct {
 ## Testing Utilities (`pkg/testing`)
 
 `github.com/BeamFoundry/rays-cache/pkg/testing` provides deterministic test doubles:
-- `FakeClock` — manually advance time for deterministic TTL, TTI, and jitter assertions. Note that `FakeClock` does not drive the background janitor's real `time.Ticker`: call `SweepExpired(ctx)` directly for sleep-free expiration tests, or wait on the real ticker when testing automatic janitor sweeps.
+- `FakeClock` — manually advance time for deterministic TTL, TTI, and jitter assertions. Note that `FakeClock` does not drive the background janitor's real `time.Ticker`: type-assert the cache returned by `cache.NewCache` and call `c.(*cache.TieredCache[K, V]).SweepExpired(ctx)` directly for sleep-free expiration tests, or wait on the real ticker when testing automatic janitor sweeps.
 - `FakeL2Store` — in-memory `L2Store` with TTL reporting and per-operation error injection.
 - `RecordingInvalidationBus` — captures published `InvalidationEvent`s and optionally fans them out across peer managers.
 - `RecordingEventListener` — records every `CacheEvent` for assertions.
