@@ -386,7 +386,7 @@ type cacheRefBinder interface {
 }
 
 // CacheRef is a typed cache holder that can be declared as a field on any Rays Service/Component
-// using `@:"Cache{name=users}"` (or shorthand `@:"Cache{users}"`) and bound automatically via
+// using `@:"Cache{Name=users}"` (or `@:"Cache"` to default to the field name) and bound automatically via
 // an embedded [CacheRefs] inner beam or [BindCacheRefs].
 type CacheRef[K comparable, V any] struct {
 	cache Cache[K, V]
@@ -447,19 +447,19 @@ func BindCacheRefs(parent any, manager CacheManager) Error {
 		if !ok {
 			continue
 		}
-		spec, err := parseCacheRefTag(rawTag)
-		if err != nil {
-			return err
-		}
-		if !spec.matched {
-			continue
-		}
 		fv := elem.Field(i)
 		if !field.IsExported() {
 			fv = UnprotectValue(fv)
 		}
 		binder, isBinder := fv.Addr().Interface().(cacheRefBinder)
 		if !isBinder {
+			continue
+		}
+		spec, err := parseCacheRefTag(rawTag)
+		if err != nil {
+			return err
+		}
+		if !spec.matched {
 			continue
 		}
 		if spec.name == "" {
@@ -507,34 +507,35 @@ func parseCacheRefTag(raw string) (cacheRefSpec, Error) {
 			}
 			k, v, hasEq := strings.Cut(token, "=")
 			if !hasEq {
-				if spec.name == "" {
-					spec.name = token
+				if token == "L1Only" {
+					spec.l1Only = true
+					continue
 				}
-				continue
+				return cacheRefSpec{}, NewCacheError(CacheTagErrorName, "unknown CacheRef tag flag", "flag", token)
 			}
 			k = strings.TrimSpace(k)
 			v = strings.TrimSpace(v)
 			switch k {
-			case "name":
+			case "Name":
 				spec.name = v
-			case "ttl":
+			case "TTL":
 				d, parseErr := time.ParseDuration(v)
 				if parseErr != nil {
-					return cacheRefSpec{}, NewCacheWrappedError(CacheTagErrorName, parseErr, "key", "ttl", "value", v)
+					return cacheRefSpec{}, NewCacheWrappedError(CacheTagErrorName, parseErr, "key", "TTL", "value", v)
 				}
 				spec.ttl = d
 				spec.hasTTL = true
-			case "tti":
+			case "TTI":
 				d, parseErr := time.ParseDuration(v)
 				if parseErr != nil {
-					return cacheRefSpec{}, NewCacheWrappedError(CacheTagErrorName, parseErr, "key", "tti", "value", v)
+					return cacheRefSpec{}, NewCacheWrappedError(CacheTagErrorName, parseErr, "key", "TTI", "value", v)
 				}
 				spec.tti = d
 				spec.hasTTI = true
-			case "l1Only":
+			case "L1Only":
 				b, parseErr := strconv.ParseBool(v)
 				if parseErr != nil {
-					return cacheRefSpec{}, NewCacheWrappedError(CacheTagErrorName, parseErr, "key", "l1Only", "value", v)
+					return cacheRefSpec{}, NewCacheWrappedError(CacheTagErrorName, parseErr, "key", "L1Only", "value", v)
 				}
 				spec.l1Only = b
 			default:

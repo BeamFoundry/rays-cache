@@ -73,7 +73,7 @@ func (r *racingManager) Register(c UntypedCache) Error {
 
 type badServiceWithUnexportedRef struct {
 	CacheRefs
-	secret     CacheRef[string, string] `@:"Inject,Cache{,users}"`
+	secret     CacheRef[string, string] `@:"Inject,Cache{,Name=users}"`
 	OnlyInject string                   `@:"Inject"`
 }
 
@@ -582,7 +582,7 @@ var _ = Describe("Cache Internal Edge Cases (100% Statement Coverage)", func() {
 		Expect(svc.secret.Cache()).NotTo(BeNil())
 
 		type mismatchRefSvc struct {
-			Bad CacheRef[int, int] `@:"Cache{users}"`
+			Bad CacheRef[int, int] `@:"Cache{Name=users}"`
 		}
 		Expect(BindCacheRefs(&mismatchRefSvc{}, base)).To(HaveOccurred())
 	})

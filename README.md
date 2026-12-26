@@ -110,7 +110,7 @@ type UserService struct {
     Service
     cache.CacheRefs
 
-    users cache.CacheRef[string, *User] `@:"Cache{name=users,ttl=10m}"`
+    users cache.CacheRef[string, *User] `@:"Cache{Name=users,TTL=10m}"`
 }
 
 var _, _ = any(&UserService{}).(Stereotype)
@@ -173,10 +173,10 @@ Repositories in `rays-orm` and `rays-data-mongo` opt in by embedding `Cacheable`
 type UserRepository struct {
     Cacheable `Name:"users" TTL:"5m" L2:"redis:primary" TxAware:"true"`
 
-    findByEmail  func(string) Optional[*User] `@:"Cache{ttl=2m,cacheNil=true}"`
-    findByStatus func(string) []*User         `@:"Cache{ttl=30s,l1Only=true}"`
+    findByEmail  func(string) Optional[*User] `@:"Cache{TTL=2m,CacheNil=true}"`
+    findByStatus func(string) []*User         `@:"Cache{TTL=30s,L1Only=true}"`
     liveCount    func() int64                 `@:"CacheSkip"`
-    evictEmail   func(string) Error           `@:"CacheEvict{key=findByEmail}"`
+    evictEmail   func(string) Error           `@:"CacheEvict{Key=findByEmail}"`
 }
 ```
 

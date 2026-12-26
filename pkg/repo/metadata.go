@@ -19,11 +19,11 @@ const (
 	FieldCacheDefault FieldCacheMode = iota
 	// FieldCacheEnabled caches the field with explicit `@:"Cache{...}"` options.
 	FieldCacheEnabled
-	// FieldCacheSkip disables caching for this field (`@:"CacheSkip"` or `@:"Cache{skip=true}"`).
+	// FieldCacheSkip disables caching for this field (`@:"CacheSkip"` or `@:"Cache{Skip=true}"`).
 	FieldCacheSkip
-	// FieldCacheEvict evicts the derived key from its query cache (`@:"CacheEvict"` or `@:"Cache{evict=true}"`).
+	// FieldCacheEvict evicts the derived key from its query cache (`@:"CacheEvict"` or `@:"Cache{Evict=true}"`).
 	FieldCacheEvict
-	// FieldCacheEvictAll clears the target region / entity cache (`@:"CacheEvict{all=true}"` or `@:"Cache{evictAll=true}"`).
+	// FieldCacheEvictAll clears the target region / entity cache (`@:"CacheEvict{All=true}"` or `@:"Cache{EvictAll=true}"`).
 	FieldCacheEvictAll
 )
 
@@ -31,8 +31,7 @@ const (
 	directiveCache      = "Cache"
 	directiveCacheSkip  = "CacheSkip"
 	directiveCacheEvict = "CacheEvict"
-	tagTrue             = "true"
-	optBypassTx         = "bypassTx"
+	optBypassTx         = "BypassTx"
 )
 
 var (
@@ -203,7 +202,7 @@ func parseCacheableTag(tag reflect.StructTag, meta *RepoMetadata) Error {
 	return nil
 }
 
-// ParseFieldCacheTag parses Rays-style `@:"Cache{k=v,...}"`, `@:"CacheSkip"`, and `@:"CacheEvict{...}"`
+// ParseFieldCacheTag parses Rays-style `@:"Cache{Key=Value,...}"`, `@:"CacheSkip"`, and `@:"CacheEvict{...}"`
 // directives from field's `@` struct tag.
 func ParseFieldCacheTag(field *reflect.StructField) (FieldCacheMetadata, Error) {
 	meta := FieldCacheMetadata{
@@ -267,10 +266,18 @@ func parseEvictOptions(body string, meta *FieldCacheMetadata) Error {
 		k = strings.TrimSpace(k)
 		v = strings.TrimSpace(v)
 		if !hasEq {
-			v = tagTrue
+			switch k {
+			case "All":
+				meta.Mode = FieldCacheEvictAll
+			case optBypassTx:
+				meta.BypassTx = true
+			default:
+				return NewCacheError(CacheTagErrorName, "unknown CacheEvict tag flag", "flag", k)
+			}
+			continue
 		}
 		switch k {
-		case "all":
+		case "All":
 			b, err := strconv.ParseBool(v)
 			if err != nil {
 				return NewCacheWrappedError(CacheTagErrorName, err, "option", k, "value", v)
@@ -278,13 +285,13 @@ func parseEvictOptions(body string, meta *FieldCacheMetadata) Error {
 			if b {
 				meta.Mode = FieldCacheEvictAll
 			}
-		case "name":
+		case "Name":
 			meta.Name = v
-		case "region":
+		case "Region":
 			meta.Region = v
-		case "key":
+		case "Key":
 			meta.Key = v
-		case "bypassTx":
+		case optBypassTx:
 			b, err := strconv.ParseBool(v)
 			if err != nil {
 				return NewCacheWrappedError(CacheTagErrorName, err, "option", k, "value", v)
@@ -324,24 +331,20 @@ func parseCacheOptions(body string, meta *FieldCacheMetadata) Error {
 
 func applyBareCacheToken(token string, meta *FieldCacheMetadata) Error {
 	switch token {
-	case "skip":
+	case "Skip":
 		meta.Mode = FieldCacheSkip
-	case "evict":
+	case "Evict":
 		meta.Mode = FieldCacheEvict
-	case "evictAll":
+	case "EvictAll":
 		meta.Mode = FieldCacheEvictAll
-	case "l1Only":
+	case "L1Only":
 		meta.L1Only = true
-	case "cacheNil":
+	case "CacheNil":
 		meta.CacheNil = true
 		meta.HasCacheNil = true
 	case optBypassTx:
 		meta.BypassTx = true
 	default:
-		if meta.Name == "" {
-			meta.Name = token
-			return nil
-		}
 		return NewCacheError(CacheTagErrorName, "unknown Cache tag flag", "flag", token)
 	}
 	return nil
@@ -349,46 +352,46 @@ func applyBareCacheToken(token string, meta *FieldCacheMetadata) Error {
 
 func applyKeyValueCacheOption(k, v string, meta *FieldCacheMetadata) Error {
 	switch k {
-	case "name":
+	case "Name":
 		meta.Name = v
-	case "region":
+	case "Region":
 		meta.Region = v
-	case "key":
+	case "Key":
 		meta.Key = v
-	case "ttl":
+	case "TTL":
 		d, err := time.ParseDuration(v)
 		if err != nil || d < 0 {
-			return NewCacheError(CacheTagErrorName, "invalid Cache ttl option", "value", v)
+			return NewCacheError(CacheTagErrorName, "invalid Cache TTL option", "value", v)
 		}
 		meta.TTL = d
 		meta.HasTTL = true
-	case "tti":
+	case "TTI":
 		d, err := time.ParseDuration(v)
 		if err != nil || d < 0 {
-			return NewCacheError(CacheTagErrorName, "invalid Cache tti option", "value", v)
+			return NewCacheError(CacheTagErrorName, "invalid Cache TTI option", "value", v)
 		}
 		meta.TTI = d
 		meta.HasTTI = true
-	case "cacheNil":
+	case "CacheNil":
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return NewCacheWrappedError(CacheTagErrorName, err, "option", k, "value", v)
 		}
 		meta.CacheNil = b
 		meta.HasCacheNil = true
-	case "l1Only":
+	case "L1Only":
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return NewCacheWrappedError(CacheTagErrorName, err, "option", k, "value", v)
 		}
 		meta.L1Only = b
-	case "bypassTx":
+	case optBypassTx:
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return NewCacheWrappedError(CacheTagErrorName, err, "option", k, "value", v)
 		}
 		meta.BypassTx = b
-	case "skip":
+	case "Skip":
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return NewCacheWrappedError(CacheTagErrorName, err, "option", k, "value", v)
@@ -396,7 +399,7 @@ func applyKeyValueCacheOption(k, v string, meta *FieldCacheMetadata) Error {
 		if b {
 			meta.Mode = FieldCacheSkip
 		}
-	case "evict":
+	case "Evict":
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return NewCacheWrappedError(CacheTagErrorName, err, "option", k, "value", v)
@@ -404,7 +407,7 @@ func applyKeyValueCacheOption(k, v string, meta *FieldCacheMetadata) Error {
 		if b {
 			meta.Mode = FieldCacheEvict
 		}
-	case "evictAll":
+	case "EvictAll":
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return NewCacheWrappedError(CacheTagErrorName, err, "option", k, "value", v)
