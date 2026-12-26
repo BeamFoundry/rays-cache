@@ -940,13 +940,15 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			type reqCtxKey struct{}
 			reqCtx, cancelReq := context.WithCancel(context.WithValue(context.Background(), reqCtxKey{}, "trace-123"))
 			var (
-				callbackCtxErr error
-				callbackVal    any
+				callbackCtxErr   error
+				callbackVal      any
+				callbackDeadline bool
 			)
 			Expect(txMgr.Start()).NotTo(HaveOccurred())
 			Expect(pOrder.DeferOrRun(reqCtx, true, func(c context.Context) Error {
 				callbackCtxErr = c.Err()
 				callbackVal = c.Value(reqCtxKey{})
+				_, callbackDeadline = c.Deadline()
 				return nil
 			})).NotTo(HaveOccurred())
 			Expect(txMgr.Commit()).NotTo(HaveOccurred())
@@ -954,6 +956,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			txMgr.End()
 			Expect(callbackCtxErr).NotTo(HaveOccurred())
 			Expect(callbackVal).To(Equal("trace-123"))
+			Expect(callbackDeadline).To(BeTrue())
 		})
 
 		It("round-trips typed L2 queries, isolates l1Only fields, captures tx snapshots, and invalidates queries on entity failure", func() {

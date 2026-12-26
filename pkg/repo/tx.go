@@ -2,10 +2,13 @@ package repo
 
 import (
 	"context"
+	"time"
 
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
+
+const defaultPostCommitTimeout = 10 * time.Second
 
 // CacheTransactionProvider coordinates repository cache reads and post-commit cache
 // mutations/invalidations with a Rays [TransactionManager] via [TransactionManager.AfterCommit].
@@ -40,16 +43,19 @@ func (p *CacheTransactionProvider) ShouldBypassRead(txAware bool) bool {
 // updates execute in FIFO order strictly after every enlisted backing [TransactionProvider]
 // has committed and ended, and are discarded if the transaction fails or rolls back.
 // The captured context is detached from request cancellation via [context.WithoutCancel]
-// (preserving values such as trace spans) so client disconnects or deadlines expiring after
-// DB commit cannot abort post-commit cache invalidation.
+// (preserving values such as trace spans) and bounded by [defaultPostCommitTimeout] when
+// the hook executes so client disconnects cannot abort post-commit cache invalidation while
+// stalled backends cannot block transaction cleanup indefinitely.
 //
 //nolint:revive // flag-parameter: txAware mirrors repository Cacheable TxAware setting
 func (p *CacheTransactionProvider) DeferOrRun(ctx context.Context, txAware bool, fn func(context.Context) Error) Error {
 	if !txAware || p == nil || p.txManager == nil || !p.txManager.IsActive() {
 		return fn(ctx)
 	}
-	postCommitCtx := context.WithoutCancel(ctx)
+	detachedCtx := context.WithoutCancel(ctx)
 	return p.txManager.AfterCommit(func() Error {
+		postCommitCtx, cancel := context.WithTimeout(detachedCtx, defaultPostCommitTimeout)
+		defer cancel()
 		if err := fn(postCommitCtx); err != nil {
 			if p.onError != nil {
 				p.onError(postCommitCtx, err)
