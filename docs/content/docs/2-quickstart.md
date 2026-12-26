@@ -71,8 +71,8 @@ type UserService struct {
     Service
     cache.CacheRefs
 
-    users    cache.CacheRef[string, *User] `@:"Cache{name=users,ttl=5m}"`
-    sessions cache.CacheRef[string, string] `@:"Cache{sessions,tti=15m,l1Only=true}"`
+    users    cache.CacheRef[string, *User] `@:"Cache{Name=users,TTL=5m}"`
+    sessions cache.CacheRef[string, string] `@:"Cache{Name=sessions,TTI=15m,L1Only=true}"`
 }
 
 var _, _ = any(&UserService{}).(Stereotype)
@@ -85,11 +85,11 @@ func (s *UserService) GetUser(ctx context.Context, id string) (Optional[*User], 
 }
 ```
 
-Supported `@:"Cache{...}"` options on `CacheRef` fields:
-- `name=<cacheName>` (or a bare first token like `@:"Cache{users}"`; defaults to the Go field name if omitted)
-- `ttl=<duration>` (e.g., `ttl=5m`)
-- `tti=<duration>` (e.g., `tti=1m`)
-- `l1Only=true|false`
+Supported `@:"Cache{...}"` options on `CacheRef` fields (PascalCase, matching Rays `@:"Inject{...}"` conventions):
+- `Name=<cacheName>` (defaults to the Go field name if `@:"Cache"` is used without `Name`)
+- `TTL=<duration>` (e.g., `TTL=5m`)
+- `TTI=<duration>` (e.g., `TTI=1m`)
+- `L1Only=true|false` (or bare `L1Only`, e.g. `@:"Cache{Name=sessions,L1Only}"`)
 
 ## 4. Programmatic Resolution via `CacheManager`
 

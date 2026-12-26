@@ -99,7 +99,7 @@ rays:
 ### `CacheManager`, `GetCache`, and `CacheRef`
 - Blank-importing `_ "github.com/BeamFoundry/rays-cache"` registers `CacheManager` (backed by `*cache.DefaultCacheManager`) and a `PreDestroy` shutdown hook (`CacheLifecycleHook`).
 - `cache.GetCache[K, V](mgr, name, opts...)` resolves YAML config, codec, L2 store, listeners, clock, and invalidation bus, creates the cache if absent, or returns the existing cache after checking type compatibility **and** L1-only compatibility (`WithDisableL2` cannot silently reuse an L2-enabled cache).
-- Embed `cache.CacheRefs` on any Rays Beam to auto-bind `cache.CacheRef[K, V]` fields tagged with `@:"Cache{name=users,ttl=5m,tti=1m,l1Only=true}"` (or shorthand `@:"Cache{users}"`).
+- Embed `cache.CacheRefs` on any Rays Beam to auto-bind `cache.CacheRef[K, V]` fields tagged with `@:"Cache{Name=users,TTL=5m,TTI=1m,L1Only=true}"` (or `@:"Cache"` to default to the field name, and bare `L1Only` flag `@:"Cache{Name=users,L1Only}"`).
 
 ### `TieredCache[K, V]` Guarantees
 - **Sharded L1**: Each shard enforces its share of `MaxEntries` and `MaxCost` without exceeding aggregate budgets (`sum(shardLimits) <= MaxEntries/MaxCost`), uses overflow-safe cost accounting, and caps TTI sliding expiry at the absolute TTL deadline.
@@ -146,10 +146,10 @@ Custom policies:
 
 Designed to be embedded by `rays-orm` and `rays-data-mongo`:
 - **Opt-in marker**: Embed `Cacheable` with optional tags: `Name`, `QueryRegion`, `L2`, `TTL`, `TTI`, `L1Only`, `TxAware` (default `true`), `CacheNil`, `CloneMode` (default `AUTO`), `SaveMode` (default `AUTO`: updates entity cache immediately outside transactions and invalidates entity keys on `AfterCommit` inside transactions; `UPDATE` always sets captured snapshots; `INVALIDATE` always deletes entity keys).
-- **Field directives** in `@:"..."` struct tag:
-  - `@:"Cache{ttl=2m,tti=30s,cacheNil=true,l1Only=true,region=...,key=...,bypassTx=true}"`
-  - `@:"CacheSkip"` (or `@:"Cache{skip=true}"`)
-  - `@:"CacheEvict{key=...,region=...,all=true,bypassTx=true}"`
+- **Field directives** in `@:"..."` struct tag (strict PascalCase parameter names matching Go exported struct fields and `Cacheable` tags; explicit `Name=...` is required rather than bare positional names):
+  - `@:"Cache{Name=...,TTL=2m,TTI=30s,CacheNil=true,L1Only=true,Region=...,Key=...,BypassTx=true}"` (also supports PascalCase bare boolean flags `L1Only`, `CacheNil`, `BypassTx`, `Skip`, `Evict`, `EvictAll`)
+  - `@:"CacheSkip"` (or `@:"Cache{Skip=true}"`)
+  - `@:"CacheEvict{Name=...,Key=...,Region=...,All=true,BypassTx=true}"` (also supports bare flags `All`, `BypassTx`)
   - Unclosed braces on known directives are rejected with `CacheTagError`.
 - **`RepositoryCache[T, K]`**:
   - `FindById`, `ExistsById`, `Save`, `SaveAll`, `Delete`, `DeleteById`, `InvalidateQueries`, `InvalidateAll`.
