@@ -39,16 +39,20 @@ func (p *CacheTransactionProvider) ShouldBypassRead(txAware bool) bool {
 // When a transaction is active, it registers fn via [TransactionManager.AfterCommit] so cache
 // updates execute in FIFO order strictly after every enlisted backing [TransactionProvider]
 // has committed and ended, and are discarded if the transaction fails or rolls back.
+// The captured context is detached from request cancellation via [context.WithoutCancel]
+// (preserving values such as trace spans) so client disconnects or deadlines expiring after
+// DB commit cannot abort post-commit cache invalidation.
 //
 //nolint:revive // flag-parameter: txAware mirrors repository Cacheable TxAware setting
 func (p *CacheTransactionProvider) DeferOrRun(ctx context.Context, txAware bool, fn func(context.Context) Error) Error {
 	if !txAware || p == nil || p.txManager == nil || !p.txManager.IsActive() {
 		return fn(ctx)
 	}
+	postCommitCtx := context.WithoutCancel(ctx)
 	return p.txManager.AfterCommit(func() Error {
-		if err := fn(ctx); err != nil {
+		if err := fn(postCommitCtx); err != nil {
 			if p.onError != nil {
-				p.onError(ctx, err)
+				p.onError(postCommitCtx, err)
 				return nil
 			}
 			return err

@@ -934,6 +934,26 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				return nil
 			})).To(Equal(boom))
 			Expect(events).NotTo(ContainElement("cache:mustNotRun"))
+
+			// Post-commit cache callback uses context.WithoutCancel so request cancellation after commit
+			// cannot abort cache invalidation while preserving context values (e.g. trace/request metadata).
+			type reqCtxKey struct{}
+			reqCtx, cancelReq := context.WithCancel(context.WithValue(context.Background(), reqCtxKey{}, "trace-123"))
+			var (
+				callbackCtxErr error
+				callbackVal    any
+			)
+			Expect(txMgr.Start()).NotTo(HaveOccurred())
+			Expect(pOrder.DeferOrRun(reqCtx, true, func(c context.Context) Error {
+				callbackCtxErr = c.Err()
+				callbackVal = c.Value(reqCtxKey{})
+				return nil
+			})).NotTo(HaveOccurred())
+			Expect(txMgr.Commit()).NotTo(HaveOccurred())
+			cancelReq() // Simulate request timeout/disconnect between Commit and End
+			txMgr.End()
+			Expect(callbackCtxErr).NotTo(HaveOccurred())
+			Expect(callbackVal).To(Equal("trace-123"))
 		})
 
 		It("round-trips typed L2 queries, isolates l1Only fields, captures tx snapshots, and invalidates queries on entity failure", func() {
