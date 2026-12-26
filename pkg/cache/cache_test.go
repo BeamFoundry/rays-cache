@@ -79,7 +79,8 @@ type sampleService struct {
 	Service
 	cache.CacheRefs
 	Users     cache.CacheRef[string, string] `@:"Cache{users}"`
-	Custom    cache.CacheRef[string, string] `@:"Cache{name=custom,ttl=1m,tti=10s,l1Only=true}"`
+	Custom    cache.CacheRef[string, string] `@:"Cache{Name=custom,TTL=1m,TTI=10s,L1Only=true}"`
+	BareL1    cache.CacheRef[string, string] `@:"Cache{bareL1,L1Only}"`
 	Implicit  cache.CacheRef[string, string] `@:"Cache"`
 	NonBinder string                         `@:"Cache{ignored}"`
 	Untagged  string
@@ -742,6 +743,7 @@ var _ = Describe("Tiered Cache, L1, Singleflight, WriteBehind, Clone, and Manage
 			Expect(cache.BindCacheRefs(svc, mgr)).NotTo(HaveOccurred())
 			Expect(svc.Users.Cache()).To(BeIdenticalTo(c1))
 			Expect(svc.Custom.Cache()).NotTo(BeNil())
+			Expect(svc.BareL1.Cache()).NotTo(BeNil())
 			Expect(svc.Implicit.Cache()).NotTo(BeNil())
 
 			// BindCacheRefs validation errors
@@ -749,17 +751,17 @@ var _ = Describe("Tiered Cache, L1, Singleflight, WriteBehind, Clone, and Manage
 			Expect(cache.BindCacheRefs("not-a-ptr", mgr)).To(HaveOccurred())
 
 			type badTTLService struct {
-				C cache.CacheRef[string, string] `@:"Cache{ttl=nope}"`
+				C cache.CacheRef[string, string] `@:"Cache{TTL=nope}"`
 			}
 			Expect(cache.BindCacheRefs(&badTTLService{}, mgr)).To(HaveOccurred())
 
 			type badTTIService struct {
-				C cache.CacheRef[string, string] `@:"Cache{tti=nope}"`
+				C cache.CacheRef[string, string] `@:"Cache{TTI=nope}"`
 			}
 			Expect(cache.BindCacheRefs(&badTTIService{}, mgr)).To(HaveOccurred())
 
 			type badL1Service struct {
-				C cache.CacheRef[string, string] `@:"Cache{l1Only=maybe}"`
+				C cache.CacheRef[string, string] `@:"Cache{L1Only=maybe}"`
 			}
 			Expect(cache.BindCacheRefs(&badL1Service{}, mgr)).To(HaveOccurred())
 
@@ -768,8 +770,18 @@ var _ = Describe("Tiered Cache, L1, Singleflight, WriteBehind, Clone, and Manage
 			}
 			Expect(cache.BindCacheRefs(&badOptService{}, mgr)).To(HaveOccurred())
 
+			type badLegacyCaseService struct {
+				C cache.CacheRef[string, string] `@:"Cache{ttl=1m}"`
+			}
+			Expect(cache.BindCacheRefs(&badLegacyCaseService{}, mgr)).To(HaveOccurred())
+
+			type badBareFlagService struct {
+				C cache.CacheRef[string, string] `@:"Cache{one,two}"`
+			}
+			Expect(cache.BindCacheRefs(&badBareFlagService{}, mgr)).To(HaveOccurred())
+
 			type unclosedBraceService struct {
-				C cache.CacheRef[string, string] `@:"Cache{ttl=5m"`
+				C cache.CacheRef[string, string] `@:"Cache{TTL=5m"`
 			}
 			Expect(cache.BindCacheRefs(&unclosedBraceService{}, mgr)).To(HaveOccurred())
 

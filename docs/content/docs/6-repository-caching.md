@@ -16,11 +16,11 @@ type UserRepository struct {
     // Repository base (e.g. OrmRepository[User, int64] or MongoRepository[User, string])
     Cacheable `Name:"users" TTL:"5m" L2:"redis:primary" TxAware:"true" CloneMode:"AUTO"`
 
-    findByEmail  func(string) Optional[*User] `@:"Cache{ttl=2m,cacheNil=true}"`
-    findByRole   func(string) []*User         `@:"Cache{ttl=30s,l1Only=true}"`
+    findByEmail  func(string) Optional[*User] `@:"Cache{TTL=2m,CacheNil=true}"`
+    findByRole   func(string) []*User         `@:"Cache{TTL=30s,L1Only=true}"`
     liveCount    func() int64                 `@:"CacheSkip"`
-    evictByEmail func(string) Error           `@:"CacheEvict{key=findByEmail}"`
-    resetAll     func() Error                 `@:"CacheEvict{all=true}"`
+    evictByEmail func(string) Error           `@:"CacheEvict{Key=findByEmail}"`
+    resetAll     func() Error                 `@:"CacheEvict{All=true}"`
 }
 ```
 
@@ -41,30 +41,32 @@ type UserRepository struct {
 
 ## 2. Field-Level `@:"Cache{...}"` Tag Directives
 
-Derived query fields use the same `@:"Directive{k=v,...}"` syntax as Rays `@:"Inject{...}"`:
+Derived query fields use the same PascalCase `@:"Directive{Key=Value,...}"` syntax as Rays `@:"Inject{...}"` and `Cacheable` tags:
 
 ### `@:"Cache{...}"`
 Configures caching for a query function field:
-- `ttl=<duration>` — per-query TTL override (e.g. `ttl=2m`)
-- `tti=<duration>` — per-query TTI override
-- `cacheNil=true|false` (or bare `cacheNil`) — cache `nil` / `OptionalEmpty` misses
-- `l1Only=true|false` (or bare `l1Only`) — store this query strictly in L1. When no explicit `region` (or `name`) is specified on a repository that uses L2, the query is automatically isolated into a dedicated `<QueryRegion>.l1` region; if an explicit `region` is specified, that region is used as-is and initialization returns an incompatibility error if that region already has L2 enabled (use a distinct region name for explicitly named L1-only queries).
-- `region=<name>` — custom query cache region name
-- `key=<name>` — logical key prefix (defaults to the Go field name)
-- `bypassTx=true|false` (or bare `bypassTx`) — bypass transaction read-skipping for this field
-- `skip=true` / `evict=true` / `evictAll=true` (or bare `skip`, `evict`, `evictAll`) — switch mode inline
+- `Name=<name>` — custom query cache name (or a bare first token like `@:"Cache{customRegion}"`)
+- `TTL=<duration>` — per-query TTL override (e.g. `TTL=2m`)
+- `TTI=<duration>` — per-query TTI override
+- `CacheNil=true|false` (or bare `CacheNil`) — cache `nil` / `OptionalEmpty` misses
+- `L1Only=true|false` (or bare `L1Only`) — store this query strictly in L1. When no explicit `Region` (or `Name`) is specified on a repository that uses L2, the query is automatically isolated into a dedicated `<QueryRegion>.l1` region; if an explicit `Region` is specified, that region is used as-is and initialization returns an incompatibility error if that region already has L2 enabled (use a distinct region name for explicitly named L1-only queries).
+- `Region=<name>` — custom query cache region name
+- `Key=<name>` — logical key prefix (defaults to the Go field name)
+- `BypassTx=true|false` (or bare `BypassTx`) — bypass transaction read-skipping for this field
+- `Skip=true` / `Evict=true` / `EvictAll=true` (or bare `Skip`, `Evict`, `EvictAll`) — switch mode inline
 
 ### `@:"CacheSkip"`
 Disables caching for this field; calls always execute directly against the database.
 
 ### `@:"CacheEvict{...}"`
 Turns the method into an eviction trigger (runs the underlying function first, then evicts if no error was returned):
-- `key=<targetFieldKey>` — evicts the specific entry matching the target query key + call arguments. When no explicit `region` (or `name`) is supplied, eviction targets both the default query region and its implicit `.l1` region; when an explicit `region` is supplied (e.g. `region=users.queries`), eviction is limited to that region.
-- `region=<name>` — target query region for key-targeted eviction (ignored when `all=true`)
-- `all=true` (or bare `all`) — always invokes `InvalidateAll`, clearing the entity cache and every linked query cache (even if `region` is also specified)
-- `bypassTx=true|false` — execute eviction immediately even during an active transaction
+- `Name=<name>` — target query cache name
+- `Key=<targetFieldKey>` — evicts the specific entry matching the target query key + call arguments. When no explicit `Region` (or `Name`) is supplied, eviction targets both the default query region and its implicit `.l1` region; when an explicit `Region` is supplied (e.g. `Region=users.queries`), eviction is limited to that region.
+- `Region=<name>` — target query region for key-targeted eviction (ignored when `All=true`)
+- `All=true` (or bare `All`) — always invokes `InvalidateAll`, clearing the entity cache and every linked query cache (even if `Region` is also specified)
+- `BypassTx=true|false` (or bare `BypassTx`) — execute eviction immediately even during an active transaction
 
-> Syntax errors such as unclosed braces (`@:"Cache{ttl=2m"`) or unknown options fail fast at initialization with `CacheTagError`.
+> Syntax errors such as unclosed braces (`@:"Cache{TTL=2m"`) or unknown/non-PascalCase options fail fast at initialization with `CacheTagError`.
 
 ## 3. Integrating `RepositoryCache[T, K]`
 

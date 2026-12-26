@@ -40,14 +40,14 @@ type plainRepo struct {
 type cachedUserRepo struct {
 	Cacheable `Name:"users" QueryRegion:"users.q" TTL:"2m" TTI:"30s" L1Only:"true" TxAware:"true" CacheNil:"false" CloneMode:"AUTO"`
 
-	FindByName    func(string) *userEntity                          `@:"Cache{ttl=1m,cacheNil=true}"`
-	FindOptional  func(string) Optional[*userEntity]                `@:"Cache{name=users.opt,tti=10s,l1Only=true}"`
-	ListByStatus  func(string, ...queryScope) ([]userEntity, Error) `@:"Cache{region=users.list}"`
+	FindByName    func(string) *userEntity                          `@:"Cache{TTL=1m,CacheNil=true}"`
+	FindOptional  func(string) Optional[*userEntity]                `@:"Cache{Name=users.opt,TTI=10s,L1Only=true}"`
+	ListByStatus  func(string, ...queryScope) ([]userEntity, Error) `@:"Cache{Region=users.list}"`
 	FindUncached  func(string) *userEntity                          `@:"CacheSkip"`
-	FindSkipFlag  func(string) *userEntity                          `@:"Cache{skip=true}"`
+	FindSkipFlag  func(string) *userEntity                          `@:"Cache{Skip=true}"`
 	StreamUsers   func(string) stream.Stream[userEntity]            `@:"Cache"`
-	EvictByName   func(string) Error                                `@:"CacheEvict{name=users.opt,key=FindOptional}"`
-	EvictAllUsers func() Error                                      `@:"CacheEvict{all=true}"`
+	EvictByName   func(string) Error                                `@:"CacheEvict{Name=users.opt,Key=FindOptional}"`
+	EvictAllUsers func() Error                                      `@:"CacheEvict{All=true}"`
 	NoTagQuery    func(string) (*userEntity, Error)
 }
 
@@ -81,12 +81,12 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			// Default naming fallback when Cacheable has no Name tag
 			type minimalRepo struct {
 				Cacheable
-				F1 func(string) *userEntity `@:"Cache{customRegion,l1Only,cacheNil,bypassTx}"`
-				F2 func(string) Error       `@:"Cache{evict}"`
-				F3 func(string) Error       `@:"Cache{evictAll}"`
-				F4 func(string) Error       `@:"Cache{skip}"`
-				F5 func(string) Error       `@:"Cache{evict=true,evictAll=true,bypassTx=true,l1Only=true}"`
-				F6 func(string) Error       `@:"CacheEvict{all,region=r1,bypassTx=true}"`
+				F1 func(string) *userEntity `@:"Cache{customRegion,L1Only,CacheNil,BypassTx}"`
+				F2 func(string) Error       `@:"Cache{Evict}"`
+				F3 func(string) Error       `@:"Cache{EvictAll}"`
+				F4 func(string) Error       `@:"Cache{Skip}"`
+				F5 func(string) Error       `@:"Cache{Evict=true,EvictAll=true,BypassTx=true,L1Only=true}"`
+				F6 func(string) Error       `@:"CacheEvict{All,Region=r1,BypassTx=true}"`
 			}
 			minMeta, err := repo.ParseRepoMetadata(reflect.TypeFor[minimalRepo](), "")
 			Expect(err).NotTo(HaveOccurred())
@@ -130,35 +130,35 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
-					f func() `@:"Cache{ttl=bad}"`
+					f func() `@:"Cache{TTL=bad}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
-					f func() `@:"Cache{tti=bad}"`
+					f func() `@:"Cache{TTI=bad}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
-					f func() `@:"Cache{cacheNil=bad}"`
+					f func() `@:"Cache{CacheNil=bad}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
-					f func() `@:"Cache{l1Only=bad}"`
+					f func() `@:"Cache{L1Only=bad}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
-					f func() `@:"Cache{bypassTx=bad}"`
+					f func() `@:"Cache{BypassTx=bad}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
-					f func() `@:"Cache{skip=bad}"`
+					f func() `@:"Cache{Skip=bad}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
-					f func() `@:"Cache{evict=bad}"`
+					f func() `@:"Cache{Evict=bad}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
-					f func() `@:"Cache{evictAll=bad}"`
+					f func() `@:"Cache{EvictAll=bad}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
@@ -166,15 +166,19 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
+					f func() `@:"Cache{ttl=1m}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
 					f func() `@:"Cache{one,two}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
-					f func() `@:"CacheEvict{all=bad}"`
+					f func() `@:"CacheEvict{All=bad}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
-					f func() `@:"CacheEvict{bypassTx=bad}"`
+					f func() `@:"CacheEvict{BypassTx=bad}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
@@ -182,11 +186,15 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
-					f func() `@:"Cache{ttl=5m"`
+					f func() `@:"CacheEvict{all=true}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
-					f func() `@:"CacheEvict{all=true"`
+					f func() `@:"Cache{TTL=5m"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"CacheEvict{All=true"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable `SaveMode:"INVALID"`
@@ -529,8 +537,8 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			type l2Repo struct {
 				Cacheable `L2:"redis:primary" CacheNil:"true"`
 				FEvict    func(string) Error       `@:"CacheEvict"`
-				FEvictTok func(string) Error       `@:"CacheEvict{,all=true}"`
-				FCacheTok func(string) *userEntity `@:"Inject Cache{,key=customK,ttl=1m}"`
+				FEvictTok func(string) Error       `@:"CacheEvict{,All=true}"`
+				FCacheTok func(string) *userEntity `@:"Inject Cache{,Key=customK,TTL=1m}"`
 			}
 			mL2, err := repo.ParseRepoMetadata(reflect.TypeFor[l2Repo](), "fallbackName")
 			Expect(err).NotTo(HaveOccurred())
@@ -579,10 +587,10 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			// Repo with live manager, then test closed-cache error handling & logging
 			type edgeRepo struct {
 				Cacheable `Name:"edge" L1Only:"true"`
-				QWithKey  func(any) (*userEntity, Error) `@:"Cache{key=myKey,ttl=1m,tti=10s,l1Only=true}"`
-				QCount    func(string) int64             `@:"Cache{name=edge.count,ttl=30s,cacheNil=true}"`
-				QEvict    func(any) Error                `@:"CacheEvict{name=edge.ev,key=evK}"`
-				QEvictAll func() Error                   `@:"CacheEvict{all=true}"`
+				QWithKey  func(any) (*userEntity, Error) `@:"Cache{Key=myKey,TTL=1m,TTI=10s,L1Only=true}"`
+				QCount    func(string) int64             `@:"Cache{Name=edge.count,TTL=30s,CacheNil=true}"`
+				QEvict    func(any) Error                `@:"CacheEvict{Name=edge.ev,Key=evK}"`
+				QEvictAll func() Error                   `@:"CacheEvict{All=true}"`
 				QOptEmpty func(string) Optional[*userEntity]
 				QVoid     func()
 				QThree    func() (int, int, int)
@@ -624,7 +632,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			extFieldValid := reflect.StructField{
 				Name: "extQ",
 				Type: reflect.TypeFor[func(string) *userEntity](),
-				Tag:  reflect.StructTag(`@:"Cache{ttl=1m}"`),
+				Tag:  reflect.StructTag(`@:"Cache{TTL=1m}"`),
 			}
 			_, err = rc.WrapQueryFunc(&extFieldValid, func([]reflect.Value) []reflect.Value { return nil })
 			Expect(err).NotTo(HaveOccurred())
@@ -632,7 +640,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			extFieldBad := reflect.StructField{
 				Name: "extBad",
 				Type: reflect.TypeFor[func(string) *userEntity](),
-				Tag:  reflect.StructTag(`@:"Cache{ttl=bad}"`),
+				Tag:  reflect.StructTag(`@:"Cache{TTL=bad}"`),
 			}
 			_, err = rc.WrapQueryFunc(&extFieldBad, func([]reflect.Value) []reflect.Value { return nil })
 			Expect(err).To(HaveOccurred())
@@ -700,7 +708,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			fRawStr := reflect.StructField{
 				Name: "QRawStr",
 				Type: reflect.TypeFor[func(string) string](),
-				Tag:  reflect.StructTag(`@:"Cache{l1Only=true}"`),
+				Tag:  reflect.StructTag(`@:"Cache{L1Only=true}"`),
 			}
 			rawStrCalls := 0
 			wrappedRawStr, err := rc.WrapQueryFunc(&fRawStr, func([]reflect.Value) []reflect.Value {
@@ -724,7 +732,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			fMid := reflect.StructField{
 				Name: "QMidCancel",
 				Type: reflect.TypeFor[func(string) string](),
-				Tag:  reflect.StructTag(`@:"Cache{l1Only=true}"`),
+				Tag:  reflect.StructTag(`@:"Cache{L1Only=true}"`),
 			}
 			midStarted := make(chan struct{})
 			midRelease := make(chan struct{})
@@ -752,7 +760,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			fPanic := reflect.StructField{
 				Name: "QPanic",
 				Type: reflect.TypeFor[func(string) string](),
-				Tag:  reflect.StructTag(`@:"Cache{l1Only=true}"`),
+				Tag:  reflect.StructTag(`@:"Cache{L1Only=true}"`),
 			}
 			panicCalls := 0
 			wrappedPanic, err := rc.WrapQueryFunc(&fPanic, func([]reflect.Value) []reflect.Value {
@@ -774,7 +782,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			fLossless := reflect.StructField{
 				Name: "QLossless",
 				Type: reflect.TypeFor[func(string) secretRecord](),
-				Tag:  reflect.StructTag(`@:"Cache{l1Only=true}"`),
+				Tag:  reflect.StructTag(`@:"Cache{L1Only=true}"`),
 			}
 			losslessCalls := 0
 			wrappedLossless, err := rc.WrapQueryFunc(&fLossless, func([]reflect.Value) []reflect.Value {
@@ -847,7 +855,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			fClosedNeg := reflect.StructField{
 				Name: "ClosedNeg",
 				Type: reflect.TypeFor[func(string) *userEntity](),
-				Tag:  reflect.StructTag(`@:"Cache{cacheNil=true}"`),
+				Tag:  reflect.StructTag(`@:"Cache{CacheNil=true}"`),
 			}
 			wrappedClosedNeg, err := rc.WrapQueryFunc(&fClosedNeg, func([]reflect.Value) []reflect.Value {
 				return []reflect.Value{reflect.Zero(reflect.TypeFor[*userEntity]())}
@@ -859,14 +867,14 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			fNewQ := reflect.StructField{
 				Name: "newQ",
 				Type: reflect.TypeFor[func(string) *userEntity](),
-				Tag:  reflect.StructTag(`@:"Cache{name=closed.q}"`),
+				Tag:  reflect.StructTag(`@:"Cache{Name=closed.q}"`),
 			}
 			_, err = rc.WrapQueryFunc(&fNewQ, func([]reflect.Value) []reflect.Value { return nil })
 			Expect(err).To(HaveOccurred())
 			fNewEv := reflect.StructField{
 				Name: "newEv",
 				Type: reflect.TypeFor[func(string) Error](),
-				Tag:  reflect.StructTag(`@:"CacheEvict{name=closed.ev}"`),
+				Tag:  reflect.StructTag(`@:"CacheEvict{Name=closed.ev}"`),
 			}
 			_, err = rc.WrapQueryFunc(&fNewEv, func([]reflect.Value) []reflect.Value { return nil })
 			Expect(err).To(HaveOccurred())
@@ -992,8 +1000,8 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				Cacheable `Name:"l2users" QueryRegion:"l2users.q" L2:"fake:primary" TxAware:"true" CacheNil:"true" SaveMode:"UPDATE"`
 				ListUsers func(string) ([]userEntity, Error) `@:"Cache"`
 				FindOpt   func(string) Optional[*userEntity] `@:"Cache"`
-				LocalOnly func(string) *userEntity           `@:"Cache{l1Only=true}"`
-				EvictLoc  func(string) Error                 `@:"CacheEvict{key=LocalOnly}"`
+				LocalOnly func(string) *userEntity           `@:"Cache{L1Only=true}"`
+				EvictLoc  func(string) Error                 `@:"CacheEvict{Key=LocalOnly}"`
 			}
 			txMgr := (tx.DefaultTransactionManager{}).New()
 			extractor := func(u *userEntity) (uint, bool) {
@@ -1134,7 +1142,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			fL2Nil := reflect.StructField{
 				Name: "L2Nil",
 				Type: reflect.TypeFor[func(string) *userEntity](),
-				Tag:  reflect.StructTag(`@:"Cache{cacheNil=true}"`),
+				Tag:  reflect.StructTag(`@:"Cache{CacheNil=true}"`),
 			}
 			l2NilCalls := 0
 			wL2Nil, err := rc1.WrapQueryFunc(&fL2Nil, func([]reflect.Value) []reflect.Value {
@@ -1260,7 +1268,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			// SaveMode:"INVALIDATE" with FAIL_CLOSED L2 delete failure still invalidates queries (both DeleteMany error and query clear error)
 			type invFailRepo struct {
 				Cacheable `Name:"l2users" QueryRegion:"invfail.q" L2:"fake:primary" SaveMode:"INVALIDATE"`
-				LocalInv  func(string) *userEntity `@:"Cache{l1Only=true}"`
+				LocalInv  func(string) *userEntity `@:"Cache{L1Only=true}"`
 			}
 			rcInvFail, err := repo.NewRepositoryCache[userEntity, uint](reflect.TypeFor[*invFailRepo](), mgr1, txMgr, extractor)
 			Expect(err).NotTo(HaveOccurred())
