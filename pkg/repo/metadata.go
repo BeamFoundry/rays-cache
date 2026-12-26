@@ -31,7 +31,6 @@ const (
 	directiveCache      = "Cache"
 	directiveCacheSkip  = "CacheSkip"
 	directiveCacheEvict = "CacheEvict"
-	tagTrue             = "true"
 	optBypassTx         = "BypassTx"
 )
 
@@ -267,7 +266,15 @@ func parseEvictOptions(body string, meta *FieldCacheMetadata) Error {
 		k = strings.TrimSpace(k)
 		v = strings.TrimSpace(v)
 		if !hasEq {
-			v = tagTrue
+			switch k {
+			case "All":
+				meta.Mode = FieldCacheEvictAll
+			case optBypassTx:
+				meta.BypassTx = true
+			default:
+				return NewCacheError(CacheTagErrorName, "unknown CacheEvict tag flag", "flag", k)
+			}
+			continue
 		}
 		switch k {
 		case "All":

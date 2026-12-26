@@ -86,7 +86,8 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				F3 func(string) Error       `@:"Cache{EvictAll}"`
 				F4 func(string) Error       `@:"Cache{Skip}"`
 				F5 func(string) Error       `@:"Cache{Evict=true,EvictAll=true,BypassTx=true,L1Only=true}"`
-				F6 func(string) Error       `@:"CacheEvict{All,Region=r1,BypassTx=true}"`
+				F6 func(string) Error       `@:"CacheEvict{All,Region=r1,BypassTx}"`
+				F7 func(string) Error       `@:"CacheEvict{Key=k1,BypassTx=true}"`
 			}
 			minMeta, err := repo.ParseRepoMetadata(reflect.TypeFor[minimalRepo](), "")
 			Expect(err).NotTo(HaveOccurred())
@@ -199,6 +200,18 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				reflect.TypeFor[struct {
 					Cacheable
 					f func() `@:"CacheEvict{all=true}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"CacheEvict{Name}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"CacheEvict{Region}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"CacheEvict{Key}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable

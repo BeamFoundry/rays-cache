@@ -447,19 +447,19 @@ func BindCacheRefs(parent any, manager CacheManager) Error {
 		if !ok {
 			continue
 		}
-		spec, err := parseCacheRefTag(rawTag)
-		if err != nil {
-			return err
-		}
-		if !spec.matched {
-			continue
-		}
 		fv := elem.Field(i)
 		if !field.IsExported() {
 			fv = UnprotectValue(fv)
 		}
 		binder, isBinder := fv.Addr().Interface().(cacheRefBinder)
 		if !isBinder {
+			continue
+		}
+		spec, err := parseCacheRefTag(rawTag)
+		if err != nil {
+			return err
+		}
+		if !spec.matched {
 			continue
 		}
 		if spec.name == "" {

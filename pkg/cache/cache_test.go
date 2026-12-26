@@ -82,7 +82,8 @@ type sampleService struct {
 	Custom    cache.CacheRef[string, string] `@:"Cache{Name=custom,TTL=1m,TTI=10s,L1Only=true}"`
 	BareL1    cache.CacheRef[string, string] `@:"Cache{Name=bareL1,L1Only}"`
 	Implicit  cache.CacheRef[string, string] `@:"Cache"`
-	NonBinder string                         `@:"Cache{Name=ignored}"`
+	OtherTag  cache.CacheRef[string, string] `@:"Inject"`
+	NonBinder string                         `@:"Cache{Skip,CacheNil=true}"`
 	Untagged  string
 }
 
