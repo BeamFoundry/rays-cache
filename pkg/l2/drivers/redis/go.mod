@@ -3,7 +3,7 @@ module github.com/BeamFoundry/rays-cache/pkg/l2/drivers/redis
 go 1.27.2
 
 require (
-	github.com/BeamFoundry/rays v0.6.0-rc.2
+	github.com/BeamFoundry/rays v0.6.0-rc.3
 	github.com/BeamFoundry/rays-cache v0.0.0-20261224171842-a920c3ee8da7 // x-release-please-version
 	github.com/onsi/ginkgo/v2 v2.40.2
 	github.com/onsi/gomega v1.47.4

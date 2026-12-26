@@ -67,6 +67,7 @@ type RepoMetadata struct {
 	TTL         time.Duration
 	TTI         time.Duration
 	CloneMode   CloneMode
+	SaveMode    SaveMode
 	Enabled     bool
 	HasTTL      bool
 	HasTTI      bool
@@ -93,6 +94,7 @@ func ParseRepoMetadata(repoType reflect.Type, defaultName string) (RepoMetadata,
 		Fields:    make(map[string]FieldCacheMetadata),
 		TxAware:   true,
 		CloneMode: CloneModes.AUTO,
+		SaveMode:  SaveModes.AUTO,
 	}
 
 	var cacheableField *reflect.StructField
@@ -190,6 +192,13 @@ func parseCacheableTag(tag reflect.StructTag, meta *RepoMetadata) Error {
 		}
 		meta.CloneMode = cm
 		meta.HasClone = true
+	}
+	if rawSave := strings.TrimSpace(tag.Get("SaveMode")); rawSave != "" {
+		var sm SaveMode
+		if err := sm.From(strings.ToUpper(rawSave)); err != nil {
+			return NewCacheWrappedError(CacheTagErrorName, err, "tag", "SaveMode", "value", rawSave)
+		}
+		meta.SaveMode = sm
 	}
 	return nil
 }

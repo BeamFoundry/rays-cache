@@ -40,7 +40,7 @@ This guide summarizes the architecture, conventions, APIs, configuration, and qu
 | `pkg/l2/drivers/memcache` *(sub-module)* | `gomemcache` `L2Store` + `L2StoreEngine` (`Qualifier:"memcache"`), `MemcacheConfigOverride` |
 | `pkg/contrib/otel` *(sub-module)* | `OtelCacheEventListener` recording OpenTelemetry counters (`rays.cache.*`) and span events |
 
-> **Sub-module dependency rule**: All 4 sub-modules independently declare `github.com/BeamFoundry/rays-cache <version> // x-release-please-version` in their `go.mod` so standalone `GOWORK=off` builds and `make mod-check` / `make build-check` pass without a workspace file.
+> **Sub-module dependency rule**: All 4 sub-modules independently declare `github.com/BeamFoundry/rays-cache <version> // x-release-please-version` alongside a local parent `replace` (`=> ../../..` for `pkg/contrib/otel`, `=> ../../../..` for `pkg/l2/drivers/*`, matching `rays-fiber`) so local builds, `GOWORK=off` checks, and CI always evaluate submodules against the local parent checkout without needing a `go.work` file (Go ignores `replace` when external consumers require the sub-module).
 
 ---
 
@@ -145,7 +145,7 @@ Custom policies:
 ## 7. Repository Caching (`pkg/repo`)
 
 Designed to be embedded by `rays-orm` and `rays-data-mongo`:
-- **Opt-in marker**: Embed `Cacheable` with optional tags: `Name`, `QueryRegion`, `L2`, `TTL`, `TTI`, `L1Only`, `TxAware` (default `true`), `CacheNil`, `CloneMode` (default `AUTO`).
+- **Opt-in marker**: Embed `Cacheable` with optional tags: `Name`, `QueryRegion`, `L2`, `TTL`, `TTI`, `L1Only`, `TxAware` (default `true`), `CacheNil`, `CloneMode` (default `AUTO`), `SaveMode` (default `AUTO`: updates entity cache immediately outside transactions and invalidates entity keys on `AfterCommit` inside transactions; `UPDATE` always sets captured snapshots; `INVALIDATE` always deletes entity keys).
 - **Field directives** in `@:"..."` struct tag:
   - `@:"Cache{ttl=2m,tti=30s,cacheNil=true,l1Only=true,region=...,key=...,bypassTx=true}"`
   - `@:"CacheSkip"` (or `@:"Cache{skip=true}"`)
@@ -161,8 +161,8 @@ Designed to be embedded by `rays-orm` and `rays-data-mongo`:
   - Guarantees single execution of `baseFn` across cancellation fallbacks and propagates original query panics to all joined singleflight callers.
 - **Transactions (`CacheTransactionProvider`)**:
   - Bypasses cache reads while `txManager.IsActive()`.
-  - Enlists into `TransactionManager`, defers cache updates to `Commit()`, discards on `Rollback()`, and logs deferred cache errors without turning a committed DB transaction into a commit failure.
-  - **Roadmap TODO**: Migrate publication from `Commit()` to `TransactionManager.AfterCommit` once implemented in `github.com/BeamFoundry/rays`.
+  - Registers deferred cache mutations/invalidations via `TransactionManager.AfterCommit`, so cache updates execute in FIFO order during `TransactionManager.End()` strictly after every enlisted backing `TransactionProvider` has committed and ended, and are automatically discarded on rollback or commit failure.
+  - Reports deferred cache errors via the installed error handler (or `TransactionManager`'s post-commit hook logger when no handler is set) without turning a committed DB transaction into a commit failure.
 
 ---
 

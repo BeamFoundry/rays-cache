@@ -188,6 +188,9 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 					Cacheable
 					f func() `@:"CacheEvict{all=true"`
 				}](),
+				reflect.TypeFor[struct {
+					Cacheable `SaveMode:"INVALID"`
+				}](),
 			}
 			for _, rt := range badRepos {
 				_, err = repo.ParseRepoMetadata(rt, "")
@@ -223,6 +226,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rc).NotTo(BeNil())
 			Expect(rc.Metadata().Name).To(Equal("users"))
+			Expect(rc.Metadata().SaveMode).To(Equal(SaveModes.AUTO))
 			Expect(rc.EntityCache()).NotTo(BeNil())
 
 			// 1. Entity FindById + clone isolation
@@ -425,7 +429,8 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				return OptionalEmpty[*userEntity]()
 			}).OrElse(nil).Name).To(Equal("Committed"))
 
-			// Commit applies staged cache update!
+			// Commit under default SaveMode:"AUTO" invalidates the entity key on AfterCommit (End)
+			// rather than writing a potentially stale snapshot, so FindById reloads fresh DB state!
 			txErr = txMgr.Transactional(func() Error {
 				_, sErr := rc.Save(&userEntity{ID: 10, Name: "UpdatedAndCommitted"}, func(u *userEntity) (*userEntity, Error) {
 					return u, nil
@@ -436,7 +441,77 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 
 			Expect(rc.FindById(10, func() Optional[*userEntity] {
 				return OptionalEmpty[*userEntity]()
-			}).OrElse(nil).Name).To(Equal("UpdatedAndCommitted"))
+			}).IsEmpty()).To(BeTrue())
+
+			// Transactional SaveAll under default SaveMode:"AUTO" also invalidates all saved IDs (ignoring nil)
+			_, err = rc.Save(&userEntity{ID: 11, Name: "PreBatch"}, func(u *userEntity) (*userEntity, Error) { return u, nil })
+			Expect(err).NotTo(HaveOccurred())
+			txErr = txMgr.Transactional(func() Error {
+				_, sErr := rc.SaveAll([]*userEntity{{ID: 11, Name: "PostBatch"}, nil}, func(list []*userEntity) ([]*userEntity, Error) {
+					return list, nil
+				})
+				return sErr
+			})
+			Expect(txErr).NotTo(HaveOccurred())
+			Expect(rc.FindById(11, func() Optional[*userEntity] {
+				return OptionalEmpty[*userEntity]()
+			}).IsEmpty()).To(BeTrue())
+
+			// Explicit SaveMode:"INVALIDATE" invalidates entity keys even on non-transactional Save/SaveAll
+			type invalidateOnSaveRepo struct {
+				Cacheable `Name:"invsave" SaveMode:"INVALIDATE"`
+			}
+			rcInv, err := repo.NewRepositoryCache[userEntity, uint](reflect.TypeFor[*invalidateOnSaveRepo](), mgr, txMgr, extractor)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInv.Metadata().SaveMode).To(Equal(SaveModes.INVALIDATE))
+			Expect(rcInv.FindById(20, func() Optional[*userEntity] {
+				return OptionalOf(&userEntity{ID: 20, Name: "Cached20"})
+			}).OrElse(nil).Name).To(Equal("Cached20"))
+			_, err = rcInv.Save(&userEntity{ID: 20, Name: "Saved20"}, func(u *userEntity) (*userEntity, Error) { return u, nil })
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInv.FindById(20, func() Optional[*userEntity] {
+				return OptionalEmpty[*userEntity]()
+			}).IsEmpty()).To(BeTrue())
+			Expect(rcInv.FindById(21, func() Optional[*userEntity] {
+				return OptionalOf(&userEntity{ID: 21, Name: "Cached21"})
+			}).OrElse(nil).Name).To(Equal("Cached21"))
+			_, err = rcInv.SaveAll([]*userEntity{{ID: 21, Name: "Saved21"}}, func(list []*userEntity) ([]*userEntity, Error) { return list, nil })
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInv.FindById(21, func() Optional[*userEntity] {
+				return OptionalEmpty[*userEntity]()
+			}).IsEmpty()).To(BeTrue())
+
+			// SaveMode:"INVALIDATE" with nil-only batch preserves cached entities; unextractable ID or nil extractor calls InvalidateAll
+			Expect(rcInv.FindById(22, func() Optional[*userEntity] {
+				return OptionalOf(&userEntity{ID: 22, Name: "Cached22"})
+			}).OrElse(nil).Name).To(Equal("Cached22"))
+			_, err = rcInv.SaveAll([]*userEntity{nil}, func(list []*userEntity) ([]*userEntity, Error) { return list, nil })
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInv.FindById(22, func() Optional[*userEntity] {
+				return OptionalEmpty[*userEntity]()
+			}).OrElse(nil).Name).To(Equal("Cached22"))
+
+			// Unextractable ID (ID: 0) triggers InvalidateAll
+			_, err = rcInv.SaveAll([]*userEntity{{ID: 0, Name: "NoID"}}, func(list []*userEntity) ([]*userEntity, Error) { return list, nil })
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInv.FindById(22, func() Optional[*userEntity] {
+				return OptionalEmpty[*userEntity]()
+			}).IsEmpty()).To(BeTrue())
+
+			// Nil idExtractor with non-nil saved entity triggers InvalidateAll
+			type invNilExtRepo struct {
+				Cacheable `Name:"invnilext" SaveMode:"INVALIDATE"`
+			}
+			rcInvNilExt, err := repo.NewRepositoryCache[userEntity, uint](reflect.TypeFor[*invNilExtRepo](), mgr, txMgr, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInvNilExt.FindById(23, func() Optional[*userEntity] {
+				return OptionalOf(&userEntity{ID: 23, Name: "Cached23"})
+			}).OrElse(nil).Name).To(Equal("Cached23"))
+			_, err = rcInvNilExt.SaveAll([]*userEntity{{ID: 23, Name: "Updated23"}}, func(list []*userEntity) ([]*userEntity, Error) { return list, nil })
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInvNilExt.FindById(23, func() Optional[*userEntity] {
+				return OptionalEmpty[*userEntity]()
+			}).IsEmpty()).To(BeTrue())
 
 			// Explicit ctx propagation via TransactionManager
 			txMgr.SetContext(context.Background())
@@ -796,33 +871,92 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			_, err = rc.WrapQueryFunc(&fNewEv, func([]reflect.Value) []reflect.Value { return nil })
 			Expect(err).To(HaveOccurred())
 
-			// CacheTransactionProvider unit edge cases
-			enlistErrMgr := &errEnlistTxManager{TransactionManager: txMgr, enlistErr: boom}
-			p := repo.NewCacheTransactionProvider(enlistErrMgr)
-			Expect(p.Error()).To(Succeed())
-			Expect(p.Commit()).NotTo(HaveOccurred()) // inactive commit is no-op
-			Expect(p.Start()).NotTo(HaveOccurred())
-			p.SetError(boom)
-			Expect(p.Error()).To(Equal(boom))
-			p.End()
+			// CacheTransactionProvider unit edge cases with TransactionManager.AfterCommit
+			afterCommitErrMgr := &errAfterCommitTxManager{TransactionManager: txMgr, afterCommitErr: boom}
+			p := repo.NewCacheTransactionProvider(afterCommitErrMgr)
 
-			// Enlist error propagates from DeferOrRun
+			// AfterCommit registration error propagates from DeferOrRun
 			Expect(txMgr.Start()).NotTo(HaveOccurred())
-			Expect(p.DeferOrRun(ctx, true, func(context.Context) Error { return nil })).To(HaveOccurred())
+			Expect(p.DeferOrRun(ctx, true, func(context.Context) Error { return nil })).To(Equal(boom))
 			txMgr.End()
 
-			// Commit reports deferred op error via handler and Error() without failing DB transaction commit
+			// AfterCommit reports deferred op error via handler without failing DB transaction commit
 			var reportedErr Error
 			p2 := repo.NewCacheTransactionProvider(txMgr)
 			p2.SetErrorHandler(func(_ context.Context, e Error) {
 				reportedErr = e
 			})
-			Expect(txMgr.Start()).NotTo(HaveOccurred())
-			Expect(p2.DeferOrRun(ctx, true, func(context.Context) Error { return boom })).NotTo(HaveOccurred())
-			Expect(p2.Commit()).NotTo(HaveOccurred())
-			Expect(p2.Error()).To(Equal(boom))
+			Expect(txMgr.Transactional(func() Error {
+				return p2.DeferOrRun(ctx, true, func(context.Context) Error { return boom })
+			})).NotTo(HaveOccurred())
 			Expect(reportedErr).To(Equal(boom))
+
+			// Without an error handler, AfterCommit returns the error to TransactionManager's hook logger without failing commit
+			pNoHandler := repo.NewCacheTransactionProvider(txMgr)
+			Expect(txMgr.Transactional(func() Error {
+				return pNoHandler.DeferOrRun(ctx, true, func(context.Context) Error { return boom })
+			})).NotTo(HaveOccurred())
+
+			// Multi-provider ordering: cache publication runs strictly after ALL enlisted DB providers commit & end,
+			// with IsActive() == false; if a later DB provider fails to commit, cache updates are discarded.
+			var events []string
+			db1 := &mockDBTxProvider{name: "db1", events: &events}
+			db2 := &mockDBTxProvider{name: "db2", events: &events}
+			var activeDuringCacheOp bool
+			pOrder := repo.NewCacheTransactionProvider(txMgr)
+			Expect(txMgr.Transactional(func() Error {
+				Expect(txMgr.Enlist(db1)).NotTo(HaveOccurred())
+				Expect(pOrder.DeferOrRun(ctx, true, func(context.Context) Error {
+					activeDuringCacheOp = txMgr.IsActive()
+					events = append(events, "cache:afterCommit")
+					return nil
+				})).NotTo(HaveOccurred())
+				Expect(txMgr.Enlist(db2)).NotTo(HaveOccurred())
+				return nil
+			})).NotTo(HaveOccurred())
+			Expect(activeDuringCacheOp).To(BeFalse())
+			Expect(events).To(Equal([]string{
+				"db1:commit", "db2:commit",
+				"db2:end", "db1:end",
+				"cache:afterCommit",
+			}))
+
+			// If db2 fails to commit after db1 committed, queued AfterCommit cache updates MUST NOT run
+			events = nil
+			db2.commitErr = boom
+			Expect(txMgr.Transactional(func() Error {
+				Expect(txMgr.Enlist(db1)).NotTo(HaveOccurred())
+				Expect(pOrder.DeferOrRun(ctx, true, func(context.Context) Error {
+					events = append(events, "cache:mustNotRun")
+					return nil
+				})).NotTo(HaveOccurred())
+				Expect(txMgr.Enlist(db2)).NotTo(HaveOccurred())
+				return nil
+			})).To(Equal(boom))
+			Expect(events).NotTo(ContainElement("cache:mustNotRun"))
+
+			// Post-commit cache callback uses context.WithoutCancel so request cancellation after commit
+			// cannot abort cache invalidation while preserving context values (e.g. trace/request metadata).
+			type reqCtxKey struct{}
+			reqCtx, cancelReq := context.WithCancel(context.WithValue(context.Background(), reqCtxKey{}, "trace-123"))
+			var (
+				callbackCtxErr   error
+				callbackVal      any
+				callbackDeadline bool
+			)
+			Expect(txMgr.Start()).NotTo(HaveOccurred())
+			Expect(pOrder.DeferOrRun(reqCtx, true, func(c context.Context) Error {
+				callbackCtxErr = c.Err()
+				callbackVal = c.Value(reqCtxKey{})
+				_, callbackDeadline = c.Deadline()
+				return nil
+			})).NotTo(HaveOccurred())
+			Expect(txMgr.Commit()).NotTo(HaveOccurred())
+			cancelReq() // Simulate request timeout/disconnect between Commit and End
 			txMgr.End()
+			Expect(callbackCtxErr).NotTo(HaveOccurred())
+			Expect(callbackVal).To(Equal("trace-123"))
+			Expect(callbackDeadline).To(BeTrue())
 		})
 
 		It("round-trips typed L2 queries, isolates l1Only fields, captures tx snapshots, and invalidates queries on entity failure", func() {
@@ -855,7 +989,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			defer func() { Expect(mgr2.Close()).NotTo(HaveOccurred()) }()
 
 			type l2QueryRepo struct {
-				Cacheable `Name:"l2users" QueryRegion:"l2users.q" L2:"fake:primary" TxAware:"true" CacheNil:"true"`
+				Cacheable `Name:"l2users" QueryRegion:"l2users.q" L2:"fake:primary" TxAware:"true" CacheNil:"true" SaveMode:"UPDATE"`
 				ListUsers func(string) ([]userEntity, Error) `@:"Cache"`
 				FindOpt   func(string) Optional[*userEntity] `@:"Cache"`
 				LocalOnly func(string) *userEntity           `@:"Cache{l1Only=true}"`
@@ -1123,6 +1257,35 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				return sErr
 			})).NotTo(HaveOccurred())
 
+			// SaveMode:"INVALIDATE" with FAIL_CLOSED L2 delete failure still invalidates queries (both DeleteMany error and query clear error)
+			type invFailRepo struct {
+				Cacheable `Name:"l2users" QueryRegion:"invfail.q" L2:"fake:primary" SaveMode:"INVALIDATE"`
+				LocalInv  func(string) *userEntity `@:"Cache{l1Only=true}"`
+			}
+			rcInvFail, err := repo.NewRepositoryCache[userEntity, uint](reflect.TypeFor[*invFailRepo](), mgr1, txMgr, extractor)
+			Expect(err).NotTo(HaveOccurred())
+			fLocInv, _ := reflect.TypeFor[invFailRepo]().FieldByName("LocalInv")
+			invFailCalls := 0
+			wLocInv, err := rcInvFail.WrapQueryFunc(&fLocInv, func([]reflect.Value) []reflect.Value {
+				invFailCalls++
+				return []reflect.Value{reflect.ValueOf(&userEntity{ID: 1, Name: "InvFresh"})}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_ = wLocInv([]reflect.Value{reflect.ValueOf("k")})
+			Expect(invFailCalls).To(Equal(1))
+			_, err = rcInvFail.SaveAll([]*userEntity{{ID: 63, Name: "InvDelFail"}}, func(l []*userEntity) ([]*userEntity, Error) { return l, nil })
+			Expect(err).NotTo(HaveOccurred())
+			_ = wLocInv([]reflect.Value{reflect.ValueOf("k")})
+			Expect(invFailCalls).To(Equal(2))
+
+			// Cover afterDeleteManySnapshot query-invalidation error branch when entity delete succeeds
+			l2.SetDeleteError(nil)
+			invFailQC, err := cache.GetCache[string, any](mgr1, "invfail.q.l1", WithDisableL2[string, any]())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(invFailQC.Close()).NotTo(HaveOccurred())
+			_, err = rcInvFail.SaveAll([]*userEntity{{ID: 63, Name: "InvQFail"}}, func(l []*userEntity) ([]*userEntity, Error) { return l, nil })
+			Expect(err).NotTo(HaveOccurred())
+
 			// Closing only the .l1 region while default region stays open covers evictQueryKey error propagation from .l1
 			l2.SetDeleteError(nil)
 			l1QC, err := cache.GetCache[string, any](mgr1, "l2users.q.l1", WithDisableL2[string, any]())
@@ -1163,9 +1326,28 @@ type fakeL2EngineForRepo struct {
 
 func (e *fakeL2EngineForRepo) Store(_ string) (L2Store, Error) { return e.store, nil }
 
-type errEnlistTxManager struct {
+type errAfterCommitTxManager struct {
 	TransactionManager
-	enlistErr Error
+	afterCommitErr Error
 }
 
-func (m *errEnlistTxManager) Enlist(_ TransactionProvider) Error { return m.enlistErr }
+func (m *errAfterCommitTxManager) AfterCommit(_ func() Error) Error { return m.afterCommitErr }
+
+type mockDBTxProvider struct {
+	commitErr Error
+	events    *[]string
+	name      string
+}
+
+func (m *mockDBTxProvider) Start() Error { return nil }
+func (m *mockDBTxProvider) Commit() Error {
+	if m.commitErr != nil {
+		return m.commitErr
+	}
+	*m.events = append(*m.events, m.name+":commit")
+	return nil
+}
+func (m *mockDBTxProvider) Rollback() Error { return nil }
+func (m *mockDBTxProvider) End()            { *m.events = append(*m.events, m.name+":end") }
+func (m *mockDBTxProvider) SetError(Error)  {}
+func (m *mockDBTxProvider) Error() Error    { return nil }

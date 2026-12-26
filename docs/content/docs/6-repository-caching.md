@@ -37,6 +37,7 @@ type UserRepository struct {
 | `TxAware` | `true` | Enable Rays `TransactionManager` read bypass & post-commit deferral |
 | `CacheNil` | `false` | Enable negative caching (`OptionalEmpty` / `nil`) by default |
 | `CloneMode` | `AUTO` | L1 value isolation mode (`NONE`, `AUTO`, `DEEP_COPY`, `CODEC`) |
+| `SaveMode` | `AUTO` | Entity-cache write mode on `Save`/`SaveAll`: `AUTO` (default — warms cache via `Set` outside transactions, invalidates via `Delete` on `AfterCommit` inside transactions so delayed post-commit hooks cannot resurrect stale/deleted entities), `UPDATE` (always `Set` captured snapshot), or `INVALIDATE` (always `Delete` entity keys) |
 
 ## 2. Field-Level `@:"Cache{...}"` Tag Directives
 
@@ -112,8 +113,6 @@ Built-in safety rules in `WrapQueryFunc`:
 
 When `TxAware:"true"` (the default) and a Rays `TransactionManager` is active on the current goroutine:
 1. **Reads (`FindById`, `ExistsById`, cached queries)** bypass the cache and hit the database directly so transactional isolation (read-your-own-writes, snapshot isolation) is preserved.
-2. **Writes & Evictions (`Save`, `SaveAll`, `Delete`, `DeleteById`, `@:"CacheEvict"`)** capture immutable snapshots/IDs and enlist `CacheTransactionProvider` into `TransactionManager`:
-   - On **Commit**: queued cache updates and query invalidations execute. If a post-commit cache operation fails, `Commit()` still returns `nil` (so an already-committed database transaction is never turned into a commit error), records the error on the provider, and logs it via the installed repository error handler when the `CacheManager` has a logger configured (without a logger, the failure is not logged).
-   - On **Rollback**: all queued cache operations are discarded so rolled-back mutations never pollute the cache.
-
-> **Roadmap Note:** Once `TransactionManager.AfterCommit` is added to `github.com/BeamFoundry/rays`, `CacheTransactionProvider` will migrate deferred publication to `AfterCommit` so multi-provider transactions publish cache updates strictly after every backing database provider has committed.
+2. **Writes & Evictions (`Save`, `SaveAll`, `Delete`, `DeleteById`, `@:"CacheEvict"`)** capture immutable snapshots/IDs and register post-commit callbacks via `TransactionManager.AfterCommit`:
+   - **Publication boundary (`End()`)**: Queued `AfterCommit` cache updates and invalidations execute in FIFO order during `TransactionManager.End()` — **strictly after** every enlisted backing database `TransactionProvider` has committed and ended (with `txManager.IsActive() == false` and request context preserved). `Commit()` alone does not run queued cache callbacks, so callers may observe stale cached values until `End()` runs. `Transactional()` automatically calls `End()` before returning; manual `Start()` / `Commit()` callers must call `End()` to publish updates. If a post-commit cache operation fails, the database transaction remains committed; when `CacheManager` has a logger configured, the repository's installed error handler logs the failure without duplicate logging, and when `CacheManager` has no logger, the error is returned to `TransactionManager`'s post-commit hook error logger.
+   - **Rollback / Commit Failure**: All queued `AfterCommit` cache callbacks are automatically discarded on rollback or commit failure — including when a later provider's `Commit()` fails after an earlier provider already committed. In that partial-commit case, cached entries for the earlier provider's committed writes are not updated and may remain stale until their configured TTL expires or a later write updates them.
