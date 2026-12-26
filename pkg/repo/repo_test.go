@@ -188,6 +188,9 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 					Cacheable
 					f func() `@:"CacheEvict{all=true"`
 				}](),
+				reflect.TypeFor[struct {
+					Cacheable `SaveMode:"INVALID"`
+				}](),
 			}
 			for _, rt := range badRepos {
 				_, err = repo.ParseRepoMetadata(rt, "")
@@ -223,6 +226,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rc).NotTo(BeNil())
 			Expect(rc.Metadata().Name).To(Equal("users"))
+			Expect(rc.Metadata().SaveMode).To(Equal(SaveModes.AUTO))
 			Expect(rc.EntityCache()).NotTo(BeNil())
 
 			// 1. Entity FindById + clone isolation
@@ -425,7 +429,8 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				return OptionalEmpty[*userEntity]()
 			}).OrElse(nil).Name).To(Equal("Committed"))
 
-			// Commit applies staged cache update!
+			// Commit under default SaveMode:"AUTO" invalidates the entity key on AfterCommit (End)
+			// rather than writing a potentially stale snapshot, so FindById reloads fresh DB state!
 			txErr = txMgr.Transactional(func() Error {
 				_, sErr := rc.Save(&userEntity{ID: 10, Name: "UpdatedAndCommitted"}, func(u *userEntity) (*userEntity, Error) {
 					return u, nil
@@ -436,7 +441,77 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 
 			Expect(rc.FindById(10, func() Optional[*userEntity] {
 				return OptionalEmpty[*userEntity]()
-			}).OrElse(nil).Name).To(Equal("UpdatedAndCommitted"))
+			}).IsEmpty()).To(BeTrue())
+
+			// Transactional SaveAll under default SaveMode:"AUTO" also invalidates all saved IDs (ignoring nil)
+			_, err = rc.Save(&userEntity{ID: 11, Name: "PreBatch"}, func(u *userEntity) (*userEntity, Error) { return u, nil })
+			Expect(err).NotTo(HaveOccurred())
+			txErr = txMgr.Transactional(func() Error {
+				_, sErr := rc.SaveAll([]*userEntity{{ID: 11, Name: "PostBatch"}, nil}, func(list []*userEntity) ([]*userEntity, Error) {
+					return list, nil
+				})
+				return sErr
+			})
+			Expect(txErr).NotTo(HaveOccurred())
+			Expect(rc.FindById(11, func() Optional[*userEntity] {
+				return OptionalEmpty[*userEntity]()
+			}).IsEmpty()).To(BeTrue())
+
+			// Explicit SaveMode:"INVALIDATE" invalidates entity keys even on non-transactional Save/SaveAll
+			type invalidateOnSaveRepo struct {
+				Cacheable `Name:"invsave" SaveMode:"INVALIDATE"`
+			}
+			rcInv, err := repo.NewRepositoryCache[userEntity, uint](reflect.TypeFor[*invalidateOnSaveRepo](), mgr, txMgr, extractor)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInv.Metadata().SaveMode).To(Equal(SaveModes.INVALIDATE))
+			Expect(rcInv.FindById(20, func() Optional[*userEntity] {
+				return OptionalOf(&userEntity{ID: 20, Name: "Cached20"})
+			}).OrElse(nil).Name).To(Equal("Cached20"))
+			_, err = rcInv.Save(&userEntity{ID: 20, Name: "Saved20"}, func(u *userEntity) (*userEntity, Error) { return u, nil })
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInv.FindById(20, func() Optional[*userEntity] {
+				return OptionalEmpty[*userEntity]()
+			}).IsEmpty()).To(BeTrue())
+			Expect(rcInv.FindById(21, func() Optional[*userEntity] {
+				return OptionalOf(&userEntity{ID: 21, Name: "Cached21"})
+			}).OrElse(nil).Name).To(Equal("Cached21"))
+			_, err = rcInv.SaveAll([]*userEntity{{ID: 21, Name: "Saved21"}}, func(list []*userEntity) ([]*userEntity, Error) { return list, nil })
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInv.FindById(21, func() Optional[*userEntity] {
+				return OptionalEmpty[*userEntity]()
+			}).IsEmpty()).To(BeTrue())
+
+			// SaveMode:"INVALIDATE" with nil-only batch preserves cached entities; unextractable ID or nil extractor calls InvalidateAll
+			Expect(rcInv.FindById(22, func() Optional[*userEntity] {
+				return OptionalOf(&userEntity{ID: 22, Name: "Cached22"})
+			}).OrElse(nil).Name).To(Equal("Cached22"))
+			_, err = rcInv.SaveAll([]*userEntity{nil}, func(list []*userEntity) ([]*userEntity, Error) { return list, nil })
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInv.FindById(22, func() Optional[*userEntity] {
+				return OptionalEmpty[*userEntity]()
+			}).OrElse(nil).Name).To(Equal("Cached22"))
+
+			// Unextractable ID (ID: 0) triggers InvalidateAll
+			_, err = rcInv.SaveAll([]*userEntity{{ID: 0, Name: "NoID"}}, func(list []*userEntity) ([]*userEntity, Error) { return list, nil })
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInv.FindById(22, func() Optional[*userEntity] {
+				return OptionalEmpty[*userEntity]()
+			}).IsEmpty()).To(BeTrue())
+
+			// Nil idExtractor with non-nil saved entity triggers InvalidateAll
+			type invNilExtRepo struct {
+				Cacheable `Name:"invnilext" SaveMode:"INVALIDATE"`
+			}
+			rcInvNilExt, err := repo.NewRepositoryCache[userEntity, uint](reflect.TypeFor[*invNilExtRepo](), mgr, txMgr, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInvNilExt.FindById(23, func() Optional[*userEntity] {
+				return OptionalOf(&userEntity{ID: 23, Name: "Cached23"})
+			}).OrElse(nil).Name).To(Equal("Cached23"))
+			_, err = rcInvNilExt.SaveAll([]*userEntity{{ID: 23, Name: "Updated23"}}, func(list []*userEntity) ([]*userEntity, Error) { return list, nil })
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rcInvNilExt.FindById(23, func() Optional[*userEntity] {
+				return OptionalEmpty[*userEntity]()
+			}).IsEmpty()).To(BeTrue())
 
 			// Explicit ctx propagation via TransactionManager
 			txMgr.SetContext(context.Background())
@@ -891,7 +966,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			defer func() { Expect(mgr2.Close()).NotTo(HaveOccurred()) }()
 
 			type l2QueryRepo struct {
-				Cacheable `Name:"l2users" QueryRegion:"l2users.q" L2:"fake:primary" TxAware:"true" CacheNil:"true"`
+				Cacheable `Name:"l2users" QueryRegion:"l2users.q" L2:"fake:primary" TxAware:"true" CacheNil:"true" SaveMode:"UPDATE"`
 				ListUsers func(string) ([]userEntity, Error) `@:"Cache"`
 				FindOpt   func(string) Optional[*userEntity] `@:"Cache"`
 				LocalOnly func(string) *userEntity           `@:"Cache{l1Only=true}"`
@@ -1158,6 +1233,35 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				_, sErr := rc1.Save(&userEntity{ID: 62, Name: "TxL2Fail"}, func(u *userEntity) (*userEntity, Error) { return u, nil })
 				return sErr
 			})).NotTo(HaveOccurred())
+
+			// SaveMode:"INVALIDATE" with FAIL_CLOSED L2 delete failure still invalidates queries (both DeleteMany error and query clear error)
+			type invFailRepo struct {
+				Cacheable `Name:"l2users" QueryRegion:"invfail.q" L2:"fake:primary" SaveMode:"INVALIDATE"`
+				LocalInv  func(string) *userEntity `@:"Cache{l1Only=true}"`
+			}
+			rcInvFail, err := repo.NewRepositoryCache[userEntity, uint](reflect.TypeFor[*invFailRepo](), mgr1, txMgr, extractor)
+			Expect(err).NotTo(HaveOccurred())
+			fLocInv, _ := reflect.TypeFor[invFailRepo]().FieldByName("LocalInv")
+			invFailCalls := 0
+			wLocInv, err := rcInvFail.WrapQueryFunc(&fLocInv, func([]reflect.Value) []reflect.Value {
+				invFailCalls++
+				return []reflect.Value{reflect.ValueOf(&userEntity{ID: 1, Name: "InvFresh"})}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_ = wLocInv([]reflect.Value{reflect.ValueOf("k")})
+			Expect(invFailCalls).To(Equal(1))
+			_, err = rcInvFail.SaveAll([]*userEntity{{ID: 63, Name: "InvDelFail"}}, func(l []*userEntity) ([]*userEntity, Error) { return l, nil })
+			Expect(err).NotTo(HaveOccurred())
+			_ = wLocInv([]reflect.Value{reflect.ValueOf("k")})
+			Expect(invFailCalls).To(Equal(2))
+
+			// Cover afterDeleteManySnapshot query-invalidation error branch when entity delete succeeds
+			l2.SetDeleteError(nil)
+			invFailQC, err := cache.GetCache[string, any](mgr1, "invfail.q.l1", WithDisableL2[string, any]())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(invFailQC.Close()).NotTo(HaveOccurred())
+			_, err = rcInvFail.SaveAll([]*userEntity{{ID: 63, Name: "InvQFail"}}, func(l []*userEntity) ([]*userEntity, Error) { return l, nil })
+			Expect(err).NotTo(HaveOccurred())
 
 			// Closing only the .l1 region while default region stays open covers evictQueryKey error propagation from .l1
 			l2.SetDeleteError(nil)

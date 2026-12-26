@@ -58,6 +58,16 @@ type CloneModeEnum struct {
 	CODEC CloneMode
 }
 
+// SaveMode controls how repository Save/SaveAll operations synchronize the entity cache.
+type SaveMode = Enum[SaveModeEnum]
+
+// SaveModeEnum defines the supported repository entity-cache save synchronization modes.
+type SaveModeEnum struct {
+	AUTO,
+	UPDATE,
+	INVALIDATE SaveMode
+}
+
 // CodecType identifies the serialization codec used for L2 storage and codec cloning.
 type CodecType = Enum[CodecTypeEnum]
 
@@ -133,6 +143,8 @@ var (
 	FailModes = FailMode{}.New()
 	// CloneModes provides initialized [CloneMode] values.
 	CloneModes = CloneMode{}.New()
+	// SaveModes provides initialized [SaveMode] values.
+	SaveModes = SaveMode{}.New()
 	// CodecTypes provides initialized [CodecType] values.
 	CodecTypes = CodecType{}.New()
 	// CompressionTypes provides initialized [CompressionType] values.

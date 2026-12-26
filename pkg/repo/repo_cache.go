@@ -84,9 +84,11 @@ func NewRepositoryCache[T any, K comparable](
 		idExtractor: idExtractor,
 		meta:        meta,
 	}
-	rc.txProvider.SetErrorHandler(func(ctx context.Context, cacheErr Error) {
-		rc.logCacheError(ctx, "Deferred transaction cache synchronization failed", cacheErr)
-	})
+	if manager.Logger() != nil {
+		rc.txProvider.SetErrorHandler(func(ctx context.Context, cacheErr Error) {
+			rc.logCacheError(ctx, "Deferred transaction cache synchronization failed", cacheErr)
+		})
+	}
 	return rc, nil
 }
 
@@ -127,13 +129,25 @@ func (r *RepositoryCache[T, K]) ExistsById(id K, loader func() (bool, Error)) (b
 	return loader()
 }
 
-// Save invokes saveFn and then updates the entity cache and clears linked query caches
-// (immediately or on transaction commit when TxAware is enabled).
+func (r *RepositoryCache[T, K]) shouldInvalidateOnSave() bool {
+	switch r.meta.SaveMode {
+	case SaveModes.INVALIDATE:
+		return true
+	case SaveModes.UPDATE:
+		return false
+	default:
+		return r.txProvider.ShouldBypassRead(r.meta.TxAware)
+	}
+}
+
+// Save invokes saveFn and then synchronizes the entity cache (updating or invalidating according
+// to SaveMode) and clears linked query caches (immediately or after transaction commit when TxAware is enabled).
 func (r *RepositoryCache[T, K]) Save(object *T, saveFn func(*T) (*T, Error)) (*T, Error) {
 	saved, err := saveFn(object)
 	if err != nil {
 		return nil, err
 	}
+	invalidateOnly := r.shouldInvalidateOnSave()
 	var (
 		capturedID K
 		hasID      bool
@@ -143,11 +157,16 @@ func (r *RepositoryCache[T, K]) Save(object *T, saveFn func(*T) (*T, Error)) (*T
 		if id, ok := r.idExtractor(saved); ok {
 			capturedID = id
 			hasID = true
-			snapshot = cache.DeepCopy(saved)
+			if !invalidateOnly {
+				snapshot = cache.DeepCopy(saved)
+			}
 		}
 	}
 	ctx := r.currentContext()
 	if cacheErr := r.txProvider.DeferOrRun(ctx, r.meta.TxAware, func(c context.Context) Error {
+		if invalidateOnly {
+			return r.afterDeleteSnapshot(c, capturedID, hasID)
+		}
 		return r.afterSaveSnapshot(c, capturedID, hasID, snapshot)
 	}); cacheErr != nil {
 		r.logCacheError(ctx, "Save cache synchronization failed", cacheErr)
@@ -155,26 +174,57 @@ func (r *RepositoryCache[T, K]) Save(object *T, saveFn func(*T) (*T, Error)) (*T
 	return saved, nil
 }
 
-// SaveAll invokes saveFn and then updates the entity cache for all saved objects and clears linked query caches.
+// SaveAll invokes saveFn and then synchronizes the entity cache for all saved objects
+// (updating or invalidating according to SaveMode) and clears linked query caches.
 func (r *RepositoryCache[T, K]) SaveAll(objects []*T, saveFn func([]*T) ([]*T, Error)) ([]*T, Error) {
 	saved, err := saveFn(objects)
 	if err != nil {
 		return nil, err
 	}
-	var entries map[K]*T
-	if r.idExtractor != nil && len(saved) > 0 {
-		entries = make(map[K]*T, len(saved))
-		for _, obj := range saved {
-			if obj == nil {
-				continue
+	invalidateOnly := r.shouldInvalidateOnSave()
+	var (
+		entries            map[K]*T
+		ids                []K
+		hasUnextractableID bool
+	)
+	if len(saved) > 0 {
+		if invalidateOnly {
+			ids = make([]K, 0, len(saved))
+			for _, obj := range saved {
+				if obj == nil {
+					continue
+				}
+				if r.idExtractor == nil {
+					hasUnextractableID = true
+					break
+				}
+				id, ok := r.idExtractor(obj)
+				if !ok {
+					hasUnextractableID = true
+					break
+				}
+				ids = append(ids, id)
 			}
-			if id, ok := r.idExtractor(obj); ok {
-				entries[id] = cache.DeepCopy(obj)
+		} else if r.idExtractor != nil {
+			entries = make(map[K]*T, len(saved))
+			for _, obj := range saved {
+				if obj == nil {
+					continue
+				}
+				if id, ok := r.idExtractor(obj); ok {
+					entries[id] = cache.DeepCopy(obj)
+				}
 			}
 		}
 	}
 	ctx := r.currentContext()
 	if cacheErr := r.txProvider.DeferOrRun(ctx, r.meta.TxAware, func(c context.Context) Error {
+		if invalidateOnly {
+			if hasUnextractableID {
+				return r.InvalidateAll(c)
+			}
+			return r.afterDeleteManySnapshot(c, ids)
+		}
 		return r.afterSaveAllSnapshot(c, entries)
 	}); cacheErr != nil {
 		r.logCacheError(ctx, "SaveAll cache synchronization failed", cacheErr)
@@ -275,6 +325,19 @@ func (r *RepositoryCache[T, K]) afterSaveAllSnapshot(ctx context.Context, entrie
 	var firstErr Error
 	if len(entries) > 0 {
 		if err := r.entityCache.SetMany(ctx, entries); err != nil {
+			firstErr = err
+		}
+	}
+	if err := r.InvalidateQueries(ctx); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+func (r *RepositoryCache[T, K]) afterDeleteManySnapshot(ctx context.Context, ids []K) Error {
+	var firstErr Error
+	if len(ids) > 0 {
+		if err := r.entityCache.DeleteMany(ctx, ids); err != nil {
 			firstErr = err
 		}
 	}
