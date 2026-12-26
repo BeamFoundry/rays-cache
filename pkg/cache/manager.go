@@ -386,7 +386,7 @@ type cacheRefBinder interface {
 }
 
 // CacheRef is a typed cache holder that can be declared as a field on any Rays Service/Component
-// using `@:"Cache{Name=users}"` (or shorthand `@:"Cache{users}"`) and bound automatically via
+// using `@:"Cache{Name=users}"` (or `@:"Cache"` to default to the field name) and bound automatically via
 // an embedded [CacheRefs] inner beam or [BindCacheRefs].
 type CacheRef[K comparable, V any] struct {
 	cache Cache[K, V]
@@ -509,10 +509,6 @@ func parseCacheRefTag(raw string) (cacheRefSpec, Error) {
 			if !hasEq {
 				if token == "L1Only" {
 					spec.l1Only = true
-					continue
-				}
-				if spec.name == "" {
-					spec.name = token
 					continue
 				}
 				return cacheRefSpec{}, NewCacheError(CacheTagErrorName, "unknown CacheRef tag flag", "flag", token)

@@ -338,10 +338,6 @@ func applyBareCacheToken(token string, meta *FieldCacheMetadata) Error {
 	case optBypassTx:
 		meta.BypassTx = true
 	default:
-		if meta.Name == "" {
-			meta.Name = token
-			return nil
-		}
 		return NewCacheError(CacheTagErrorName, "unknown Cache tag flag", "flag", token)
 	}
 	return nil

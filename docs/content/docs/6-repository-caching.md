@@ -45,7 +45,7 @@ Derived query fields use the same PascalCase `@:"Directive{Key=Value,...}"` synt
 
 ### `@:"Cache{...}"`
 Configures caching for a query function field:
-- `Name=<name>` — custom query cache name (or a bare first token like `@:"Cache{customRegion}"`)
+- `Name=<name>` — custom query cache name (must use explicit `Name=...`)
 - `TTL=<duration>` — per-query TTL override (e.g. `TTL=2m`)
 - `TTI=<duration>` — per-query TTI override
 - `CacheNil=true|false` (or bare `CacheNil`) — cache `nil` / `OptionalEmpty` misses

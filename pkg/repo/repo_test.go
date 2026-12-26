@@ -81,7 +81,7 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			// Default naming fallback when Cacheable has no Name tag
 			type minimalRepo struct {
 				Cacheable
-				F1 func(string) *userEntity `@:"Cache{customRegion,L1Only,CacheNil,BypassTx}"`
+				F1 func(string) *userEntity `@:"Cache{Name=customRegion,L1Only,CacheNil,BypassTx}"`
 				F2 func(string) Error       `@:"Cache{Evict}"`
 				F3 func(string) Error       `@:"Cache{EvictAll}"`
 				F4 func(string) Error       `@:"Cache{Skip}"`
@@ -170,7 +170,19 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable
-					f func() `@:"Cache{one,two}"`
+					f func() `@:"Cache{users}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"Cache{skip}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"Cache{evictAll}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"Cache{l1Only}"`
 				}](),
 				reflect.TypeFor[struct {
 					Cacheable

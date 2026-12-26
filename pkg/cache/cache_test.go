@@ -78,11 +78,11 @@ func (s *stubUntypedCache) Close() Error              { return s.closeErr }
 type sampleService struct {
 	Service
 	cache.CacheRefs
-	Users     cache.CacheRef[string, string] `@:"Cache{users}"`
+	Users     cache.CacheRef[string, string] `@:"Cache{Name=users}"`
 	Custom    cache.CacheRef[string, string] `@:"Cache{Name=custom,TTL=1m,TTI=10s,L1Only=true}"`
-	BareL1    cache.CacheRef[string, string] `@:"Cache{bareL1,L1Only}"`
+	BareL1    cache.CacheRef[string, string] `@:"Cache{Name=bareL1,L1Only}"`
 	Implicit  cache.CacheRef[string, string] `@:"Cache"`
-	NonBinder string                         `@:"Cache{ignored}"`
+	NonBinder string                         `@:"Cache{Name=ignored}"`
 	Untagged  string
 }
 
@@ -775,10 +775,15 @@ var _ = Describe("Tiered Cache, L1, Singleflight, WriteBehind, Clone, and Manage
 			}
 			Expect(cache.BindCacheRefs(&badLegacyCaseService{}, mgr)).To(HaveOccurred())
 
-			type badBareFlagService struct {
-				C cache.CacheRef[string, string] `@:"Cache{one,two}"`
+			type badBareNameService struct {
+				C cache.CacheRef[string, string] `@:"Cache{users}"`
 			}
-			Expect(cache.BindCacheRefs(&badBareFlagService{}, mgr)).To(HaveOccurred())
+			Expect(cache.BindCacheRefs(&badBareNameService{}, mgr)).To(HaveOccurred())
+
+			type badLegacyBareFlagService struct {
+				C cache.CacheRef[string, string] `@:"Cache{l1Only}"`
+			}
+			Expect(cache.BindCacheRefs(&badLegacyBareFlagService{}, mgr)).To(HaveOccurred())
 
 			type unclosedBraceService struct {
 				C cache.CacheRef[string, string] `@:"Cache{TTL=5m"`
