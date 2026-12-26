@@ -331,6 +331,40 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Name()).To(Equal(CacheTagErrorName))
 
+			// Outer tags on concrete Cacheable embedding fields override inherited base settings
+			// and keep distinct repositories sharing a base struct isolated.
+			type sharedCacheableBase struct {
+				Cacheable `TTL:"5m"`
+			}
+			type outerRepoA struct {
+				sharedCacheableBase `Name:"users-a" L1Only:"true"`
+			}
+			type outerRepoB struct {
+				sharedCacheableBase `Name:"users-b" TTL:"2m"`
+			}
+			metaA, err := repo.ParseRepoMetadata(reflect.TypeFor[outerRepoA](), "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(metaA.Enabled).To(BeTrue())
+			Expect(metaA.Name).To(Equal("users-a"))
+			Expect(metaA.QueryRegion).To(Equal("users-a.queries"))
+			Expect(metaA.TTL).To(Equal(5 * time.Minute))
+			Expect(metaA.L1Only).To(BeTrue())
+
+			metaB, err := repo.ParseRepoMetadata(reflect.TypeFor[outerRepoB](), "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(metaB.Enabled).To(BeTrue())
+			Expect(metaB.Name).To(Equal("users-b"))
+			Expect(metaB.QueryRegion).To(Equal("users-b.queries"))
+			Expect(metaB.TTL).To(Equal(2 * time.Minute))
+			Expect(metaB.L1Only).To(BeFalse())
+
+			type badOuterOverrideRepo struct {
+				sharedCacheableBase `TTL:"nope"`
+			}
+			_, err = repo.ParseRepoMetadata(reflect.TypeFor[badOuterOverrideRepo](), "")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal(CacheTagErrorName))
+
 			// Cacheable @ shorthand syntax, repeated CacheEvict directives, ${...} placeholders, and YAML config objects
 			type atShorthandRepo struct {
 				Cacheable  `@:"Name=orders,TTL=2m,TTI=10s,TxAware,CacheNil,L1Only,CloneMode=DEEP_COPY,SaveMode=INVALIDATE"`

@@ -334,8 +334,16 @@ func bindCacheableRecursive(structType reflect.Type, spec *cacheableTagSpec, vis
 			continue
 		}
 		found, recErr := bindCacheableRecursive(ft, spec, visited)
-		if recErr != nil || found {
-			return found, recErr
+		if recErr != nil {
+			return false, recErr
+		}
+		if found {
+			if field.Tag != "" {
+				if _, bindErr := DefaultTypeCache.BindField(&field, spec); bindErr != nil {
+					return false, bindErr
+				}
+			}
+			return true, nil
 		}
 	}
 	return false, nil
