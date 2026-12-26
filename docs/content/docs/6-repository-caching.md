@@ -24,6 +24,11 @@ type UserRepository struct {
 }
 ```
 
+`Cacheable` is parsed via Rays `DefaultTypeCache.BindAnnotationForInterface[Cacheable]`, so all three declarative annotation forms are supported and can be combined:
+- **Direct Go struct tags**: ``Cacheable `Name:"users" TTL:"5m" L2:"redis:primary" TxAware:"true"` ``
+- **Unified `@` shorthand**: ``Cacheable `@:"Name=users,TTL=5m,TxAware,CloneMode=AUTO"` ``
+- **YAML placeholders & direct config objects**: ``Cacheable `@:"${app.cache.users}" TTL:"${app.cache.users.ttl:5m}"` ``
+
 ### `Cacheable` Struct Tags
 
 | Tag | Default | Description |
@@ -41,13 +46,13 @@ type UserRepository struct {
 
 ## 2. Field-Level `@:"Cache{...}"` Tag Directives
 
-Derived query fields use the same PascalCase `@:"Directive{Key=Value,...}"` syntax as Rays `@:"Inject{...}"` and `Cacheable` tags:
+Derived query fields are parsed via Rays `DefaultTypeCache.BindMember`, using the same PascalCase `@:"Directive{Key=Value,...}"` syntax as Rays `@:"Inject{...}"` and `Cacheable` tags. All directive values support `${path:default}` config placeholders and direct YAML config object binding (e.g. `@:"Cache${app.cache.queries.byEmail}{CacheNil}"`). Multiple directives in the same `@` tag are comma-separated (e.g. `@:"Inject,Cache{TTL=1m}"`).
 
 ### `@:"Cache{...}"`
 Configures caching for a query function field:
 - `Name=<name>` — custom query cache name (must use explicit `Name=...`)
-- `TTL=<duration>` — per-query TTL override (e.g. `TTL=2m`)
-- `TTI=<duration>` — per-query TTI override
+- `TTL=<duration>` — per-query TTL override (e.g. `TTL=2m`, must be `>= 0`)
+- `TTI=<duration>` — per-query TTI override (must be `>= 0`)
 - `CacheNil=true|false` (or bare `CacheNil`) — cache `nil` / `OptionalEmpty` misses
 - `L1Only=true|false` (or bare `L1Only`) — store this query strictly in L1. When no explicit `Region` (or `Name`) is specified on a repository that uses L2, the query is automatically isolated into a dedicated `<QueryRegion>.l1` region; if an explicit `Region` is specified, that region is used as-is and initialization returns an incompatibility error if that region already has L2 enabled (use a distinct region name for explicitly named L1-only queries).
 - `Region=<name>` — custom query cache region name
@@ -59,14 +64,14 @@ Configures caching for a query function field:
 Disables caching for this field; calls always execute directly against the database.
 
 ### `@:"CacheEvict{...}"`
-Turns the method into an eviction trigger (runs the underlying function first, then evicts if no error was returned):
+Turns the method into an eviction trigger (runs the underlying function first, then evicts if no error was returned). `@:"CacheEvict{...}"` is **repeatable** on the same field to evict multiple keys or regions in one call (e.g. `@:"CacheEvict{Key=findByEmail},CacheEvict{Key=findByRole,Region=users.roles}"`):
 - `Name=<name>` — target query cache name
 - `Key=<targetFieldKey>` — evicts the specific entry matching the target query key + call arguments. When no explicit `Region` (or `Name`) is supplied, eviction targets both the default query region and its implicit `.l1` region; when an explicit `Region` is supplied (e.g. `Region=users.queries`), eviction is limited to that region.
 - `Region=<name>` — target query region for key-targeted eviction (ignored when `All=true`)
 - `All=true` (or bare `All`) — always invokes `InvalidateAll`, clearing the entity cache and every linked query cache (even if `Region` is also specified)
 - `BypassTx=true|false` (or bare `BypassTx`) — execute eviction immediately even during an active transaction
 
-> Syntax errors such as unclosed braces (`@:"Cache{TTL=2m"`) or unknown/non-PascalCase options fail fast at initialization with `CacheTagError`.
+> Syntax errors (such as unclosed braces `@:"Cache{TTL=2m"` or empty entries), negative `TTL`/`TTI` values, unknown/non-PascalCase options, and conflicting directives on the same field (`@:"CacheSkip,Cache"`, `@:"Cache,CacheEvict"`, `@:"Cache{Skip,Evict}"`, etc.) fail fast at initialization with `CacheTagError`.
 
 ## 3. Integrating `RepositoryCache[T, K]`
 

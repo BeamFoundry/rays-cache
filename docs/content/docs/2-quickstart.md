@@ -85,11 +85,25 @@ func (s *UserService) GetUser(ctx context.Context, id string) (Optional[*User], 
 }
 ```
 
-Supported `@:"Cache{...}"` options on `CacheRef` fields (PascalCase, matching Rays `@:"Inject{...}"` conventions):
+Supported `@:"Cache{...}"` options on `CacheRef` fields (parsed via Rays `DefaultTypeCache.BindMember`, matching Rays `@:"Inject{...}"` PascalCase conventions):
 - `Name=<cacheName>` (defaults to the Go field name if `@:"Cache"` is used without `Name`)
-- `TTL=<duration>` (e.g., `TTL=5m`)
-- `TTI=<duration>` (e.g., `TTI=1m`)
+- `TTL=<duration>` (e.g., `TTL=5m`, must be `>= 0`)
+- `TTI=<duration>` (e.g., `TTI=1m`, must be `>= 0`)
 - `L1Only=true|false` (or bare `L1Only`, e.g. `@:"Cache{Name=sessions,L1Only}"`)
+
+Because `CacheRef` binding uses Rays declarative annotations, you can also reference YAML configuration values with `${path:default}` placeholders or bind an entire YAML config object directly:
+
+```go
+type UserService struct {
+    Service
+    cache.CacheRefs
+
+    users    cache.CacheRef[string, *User] `@:"Cache{Name=${app.users.cache:users},TTL=${app.users.ttl:5m}}"`
+    sessions cache.CacheRef[string, string] `@:"Cache${app.sessions.cache}{L1Only}"`
+}
+```
+
+`BindCacheRefs` validates all `CacheRef` tags in a first pass before resolving or registering any cache, so a malformed tag on any field leaves the service and `CacheManager` untouched.
 
 ## 4. Programmatic Resolution via `CacheManager`
 

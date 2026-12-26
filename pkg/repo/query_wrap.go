@@ -198,22 +198,60 @@ func (r *RepositoryCache[T, K]) WrapQueryFunc(
 	}, nil
 }
 
+type resolvedEvictTarget struct {
+	qc        Cache[string, any]
+	keyPrefix string
+	meta      FieldCacheMetadata
+	all       bool
+	txAware   bool
+}
+
 func (r *RepositoryCache[T, K]) wrapEvictFunc(
 	field *reflect.StructField,
 	fieldMeta *FieldCacheMetadata,
 	baseFn func([]reflect.Value) []reflect.Value,
 ) (func([]reflect.Value) []reflect.Value, Error) {
-	qc, err := r.queryCacheFor(fieldMeta)
-	if err != nil {
-		return nil, err
+	rawTargets := fieldMeta.Evicts
+	if len(rawTargets) == 0 {
+		rawTargets = []FieldEvictMetadata{{
+			Name:     fieldMeta.Name,
+			Region:   fieldMeta.Region,
+			Key:      fieldMeta.Key,
+			All:      fieldMeta.Mode == FieldCacheEvictAll,
+			BypassTx: fieldMeta.BypassTx,
+		}}
 	}
-	keyPrefix := field.Name
-	if fieldMeta.Key != "" {
-		keyPrefix = fieldMeta.Key
+
+	targets := make([]resolvedEvictTarget, 0, len(rawTargets))
+	for _, em := range rawTargets {
+		targetMeta := FieldCacheMetadata{
+			Name:     em.Name,
+			Region:   em.Region,
+			Key:      em.Key,
+			BypassTx: em.BypassTx,
+			Mode:     FieldCacheEvict,
+		}
+		if em.All {
+			targetMeta.Mode = FieldCacheEvictAll
+		}
+		qc, err := r.queryCacheFor(&targetMeta)
+		if err != nil {
+			return nil, err
+		}
+		keyPrefix := field.Name
+		if em.Key != "" {
+			keyPrefix = em.Key
+		}
+		targets = append(targets, resolvedEvictTarget{
+			qc:        qc,
+			keyPrefix: keyPrefix,
+			meta:      targetMeta,
+			all:       em.All,
+			txAware:   r.meta.TxAware && !em.BypassTx,
+		})
 	}
-	txAware := r.meta.TxAware && !fieldMeta.BypassTx
+
 	hasErrOut := hasTrailingError(field.Type)
-	metaCopy := *fieldMeta
 
 	return func(args []reflect.Value) []reflect.Value {
 		outs := baseFn(args)
@@ -221,26 +259,39 @@ func (r *RepositoryCache[T, K]) wrapEvictFunc(
 			return outs
 		}
 		ctx := r.currentContext()
-		if metaCopy.Mode == FieldCacheEvictAll {
-			if evErr := r.txProvider.DeferOrRun(ctx, txAware, func(c context.Context) Error {
-				return r.InvalidateAll(c)
-			}); evErr != nil {
-				r.logCacheError(ctx, "Failed to evict all repository caches", evErr)
+		var (
+			argValues  []any
+			argsReady  bool
+			hasDynFunc = hasDynamicFuncArg(args)
+		)
+		for i := range targets {
+			t := &targets[i]
+			if t.all {
+				if evErr := r.txProvider.DeferOrRun(ctx, t.txAware, func(c context.Context) Error {
+					return r.InvalidateAll(c)
+				}); evErr != nil {
+					r.logCacheError(ctx, "Failed to evict all repository caches", evErr)
+				}
+				continue
 			}
-			return outs
-		}
-
-		if hasDynamicFuncArg(args) {
-			return outs
-		}
-		cacheKey, keyErr := EncodeArgsKey(keyPrefix, extractArgValues(args)...)
-		if keyErr != nil {
-			return outs
-		}
-		if evErr := r.txProvider.DeferOrRun(ctx, txAware, func(c context.Context) Error {
-			return r.evictQueryKey(c, &metaCopy, qc, cacheKey)
-		}); evErr != nil {
-			r.logCacheError(ctx, "Failed to evict query cache entry", evErr)
+			if hasDynFunc {
+				continue
+			}
+			if !argsReady {
+				argValues = extractArgValues(args)
+				argsReady = true
+			}
+			cacheKey, keyErr := EncodeArgsKey(t.keyPrefix, argValues...)
+			if keyErr != nil {
+				continue
+			}
+			targetMeta := t.meta
+			targetQC := t.qc
+			if evErr := r.txProvider.DeferOrRun(ctx, t.txAware, func(c context.Context) Error {
+				return r.evictQueryKey(c, &targetMeta, targetQC, cacheKey)
+			}); evErr != nil {
+				r.logCacheError(ctx, "Failed to evict query cache entry", evErr)
+			}
 		}
 		return outs
 	}, nil

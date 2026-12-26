@@ -4,9 +4,7 @@ import (
 	"context"
 	"maps"
 	"reflect"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,9 +18,6 @@ import (
 )
 
 const defaultL2Instance = "primary"
-
-//nolint:gocritic // regexpSimplify false positive on optional brace capture group matching Rays tag grammar
-var reCacheRefTag = regexp.MustCompile(`([A-Z][A-Za-z]*)(?:{([^}]*)}|)`)
 
 // ManagerConfig holds the top-level settings for [DefaultCacheManager].
 type ManagerConfig struct {
@@ -429,7 +424,9 @@ func (r *CacheRefs) PostConstruct(parent any) Error {
 }
 
 // BindCacheRefs inspects parent (a pointer to a struct) and binds every [CacheRef] field annotated
-// with `@:"Cache{...}"` using manager.
+// with `@:"Cache{...}"` using manager. All field tags are parsed and validated via Rays
+// [DefaultTypeCache.BindMember] before any cache is resolved or bound, so a malformed tag on any
+// field leaves parent and manager untouched.
 func BindCacheRefs(parent any, manager CacheManager) Error {
 	if parent == nil || manager == nil {
 		return NewCacheError(CacheConfigErrorName, "parent and cache manager must be non-nil")
@@ -441,10 +438,15 @@ func BindCacheRefs(parent any, manager CacheManager) Error {
 	elem := rv.Elem()
 	rt := elem.Type()
 
+	type pendingCacheRef struct {
+		binder cacheRefBinder
+		spec   cacheRefSpec
+	}
+	var pending []pendingCacheRef
+
 	for i := range rt.NumField() {
 		field := rt.Field(i)
-		rawTag, ok := field.Tag.Lookup("@")
-		if !ok {
+		if _, ok := field.Tag.Lookup("@"); !ok {
 			continue
 		}
 		fv := elem.Field(i)
@@ -455,93 +457,52 @@ func BindCacheRefs(parent any, manager CacheManager) Error {
 		if !isBinder {
 			continue
 		}
-		spec, err := parseCacheRefTag(rawTag)
+		var tagSpec cacheRefTagSpec
+		matched, err := DefaultTypeCache.BindMember(&field, "Cache", &tagSpec)
 		if err != nil {
-			return err
+			return NewCacheWrappedError(CacheTagErrorName, err, "field", field.Name)
 		}
-		if !spec.matched {
+		if !matched {
 			continue
+		}
+		spec := cacheRefSpec{
+			name:   strings.TrimSpace(tagSpec.Name),
+			l1Only: tagSpec.L1Only,
 		}
 		if spec.name == "" {
 			spec.name = field.Name
 		}
-		if bindErr := binder.bindCache(manager, &spec); bindErr != nil {
+		if tagSpec.TTL != nil {
+			spec.ttl = *tagSpec.TTL
+			spec.hasTTL = true
+		}
+		if tagSpec.TTI != nil {
+			spec.tti = *tagSpec.TTI
+			spec.hasTTI = true
+		}
+		pending = append(pending, pendingCacheRef{binder: binder, spec: spec})
+	}
+
+	for i := range pending {
+		if bindErr := pending[i].binder.bindCache(manager, &pending[i].spec); bindErr != nil {
 			return bindErr
 		}
 	}
 	return nil
 }
 
-type cacheRefSpec struct {
-	name    string
-	ttl     time.Duration
-	tti     time.Duration
-	hasTTL  bool
-	hasTTI  bool
-	l1Only  bool
-	matched bool
+type cacheRefTagSpec struct {
+	TTL    *time.Duration `config:"ttl" validate:"omitempty,gte=0"`
+	TTI    *time.Duration `config:"tti" validate:"omitempty,gte=0"`
+	Name   string         `config:"name"`
+	L1Only bool           `config:"l1Only"`
 }
 
-func parseCacheRefTag(raw string) (cacheRefSpec, Error) {
-	var spec cacheRefSpec
-	for _, idx := range reCacheRefTag.FindAllStringSubmatchIndex(raw, -1) {
-		name := raw[idx[2]:idx[3]]
-		if !strings.EqualFold(name, "Cache") {
-			continue
-		}
-		if idx[4] == -1 && idx[1] < len(raw) && raw[idx[1]] == '{' {
-			return cacheRefSpec{}, NewCacheError(CacheTagErrorName, "unclosed brace in CacheRef tag", "tag", raw)
-		}
-		spec.matched = true
-		body := ""
-		if idx[4] != -1 {
-			body = strings.TrimSpace(raw[idx[4]:idx[5]])
-		}
-		if body == "" {
-			continue
-		}
-		for token := range strings.SplitSeq(body, ",") {
-			token = strings.TrimSpace(token)
-			if token == "" {
-				continue
-			}
-			k, v, hasEq := strings.Cut(token, "=")
-			if !hasEq {
-				if token == "L1Only" {
-					spec.l1Only = true
-					continue
-				}
-				return cacheRefSpec{}, NewCacheError(CacheTagErrorName, "unknown CacheRef tag flag", "flag", token)
-			}
-			k = strings.TrimSpace(k)
-			v = strings.TrimSpace(v)
-			switch k {
-			case "Name":
-				spec.name = v
-			case "TTL":
-				d, parseErr := time.ParseDuration(v)
-				if parseErr != nil {
-					return cacheRefSpec{}, NewCacheWrappedError(CacheTagErrorName, parseErr, "key", "TTL", "value", v)
-				}
-				spec.ttl = d
-				spec.hasTTL = true
-			case "TTI":
-				d, parseErr := time.ParseDuration(v)
-				if parseErr != nil {
-					return cacheRefSpec{}, NewCacheWrappedError(CacheTagErrorName, parseErr, "key", "TTI", "value", v)
-				}
-				spec.tti = d
-				spec.hasTTI = true
-			case "L1Only":
-				b, parseErr := strconv.ParseBool(v)
-				if parseErr != nil {
-					return cacheRefSpec{}, NewCacheWrappedError(CacheTagErrorName, parseErr, "key", "L1Only", "value", v)
-				}
-				spec.l1Only = b
-			default:
-				return cacheRefSpec{}, NewCacheError(CacheTagErrorName, "unknown CacheRef tag option", "option", k)
-			}
-		}
-	}
-	return spec, nil
+type cacheRefSpec struct {
+	name   string
+	ttl    time.Duration
+	tti    time.Duration
+	hasTTL bool
+	hasTTI bool
+	l1Only bool
 }

@@ -17,6 +17,7 @@ import (
 	cachetesting "github.com/BeamFoundry/rays-cache/pkg/testing"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
+	raystesting "github.com/BeamFoundry/rays/pkg/testing"
 )
 
 func TestCache(t *testing.T) {
@@ -790,6 +791,71 @@ var _ = Describe("Tiered Cache, L1, Singleflight, WriteBehind, Clone, and Manage
 				C cache.CacheRef[string, string] `@:"Cache{TTL=5m"`
 			}
 			Expect(cache.BindCacheRefs(&unclosedBraceService{}, mgr)).To(HaveOccurred())
+
+			type negativeTTLService struct {
+				C cache.CacheRef[string, string] `@:"Cache{TTL=-1s}"`
+			}
+			Expect(cache.BindCacheRefs(&negativeTTLService{}, mgr)).To(HaveOccurred())
+
+			type negativeTTIService struct {
+				C cache.CacheRef[string, string] `@:"Cache{TTI=-1s}"`
+			}
+			Expect(cache.BindCacheRefs(&negativeTTIService{}, mgr)).To(HaveOccurred())
+
+			type emptyEntryService struct {
+				C cache.CacheRef[string, string] `@:"Cache{,Name=users}"`
+			}
+			Expect(cache.BindCacheRefs(&emptyEntryService{}, mgr)).To(HaveOccurred())
+
+			// Non-CacheRef fields with repository @:"Cache{...}" directives are ignored by BindCacheRefs
+			type mixedRepoAndRefService struct {
+				FindByEmail func(string) string            `@:"Cache{Skip}"`
+				Ref         cache.CacheRef[string, string] `@:"Cache{Name=mixedRef}"`
+			}
+			mixedSvc := &mixedRepoAndRefService{}
+			Expect(cache.BindCacheRefs(mixedSvc, mgr)).NotTo(HaveOccurred())
+			Expect(mixedSvc.Ref.Cache()).NotTo(BeNil())
+			Expect(mixedSvc.Ref.Cache().Name()).To(Equal("mixedRef"))
+
+			// Atomic 2-pass validation: a malformed tag on a later field leaves earlier fields and manager untouched
+			type atomicRefService struct {
+				First  cache.CacheRef[string, string] `@:"Cache{Name=atomicOK}"`
+				Second cache.CacheRef[string, string] `@:"Cache{TTL=nope}"`
+			}
+			atomicSvc := &atomicRefService{}
+			atomicErr := cache.BindCacheRefs(atomicSvc, mgr)
+			Expect(atomicErr).To(HaveOccurred())
+			Expect(atomicErr.Name()).To(Equal(CacheTagErrorName))
+			Expect(atomicSvc.First.Cache()).To(BeNil())
+			Expect(mgr.Lookup("atomicOK").IsEmpty()).To(BeTrue())
+
+			// Declarative ${...} placeholder interpolation and direct YAML config object binding via Rays DefaultTypeCache
+			raystesting.GetContainer().Reset()
+			Expect(raystesting.GetContainer().LoadConfigAt(map[string]any{
+				"ref": map[string]any{
+					"name": "cfg-placeholder",
+					"ttl":  "45s",
+					"obj": map[string]any{
+						"name": "cfg-object",
+						"ttl":  "90s",
+						"tti":  "15s",
+					},
+				},
+			}, "app")).NotTo(HaveOccurred())
+			Expect(raystesting.GetContainer().Initialize()).NotTo(HaveOccurred())
+			defer raystesting.GetContainer().Reset()
+
+			type configDrivenRefService struct {
+				Placeholder cache.CacheRef[string, string] `@:"Cache{Name=${app.ref.name:fallback},TTL=${app.ref.ttl:2m}}"`
+				ConfigObj   cache.CacheRef[string, string] `@:"Cache${app.ref.obj}{L1Only}"`
+			}
+			cfgSvc := &configDrivenRefService{}
+			Expect(cache.BindCacheRefs(cfgSvc, mgr)).NotTo(HaveOccurred())
+			Expect(cfgSvc.Placeholder.Cache()).NotTo(BeNil())
+			Expect(cfgSvc.Placeholder.Cache().Name()).To(Equal("cfg-placeholder"))
+			Expect(cfgSvc.ConfigObj.Cache()).NotTo(BeNil())
+			Expect(cfgSvc.ConfigObj.Cache().Name()).To(Equal("cfg-object"))
+			Expect(cfgSvc.ConfigObj.Cache().(*cache.TieredCache[string, string]).HasL2()).To(BeFalse())
 
 			// Incompatible L1-only request against existing L2-backed cache is rejected
 			_, err = cache.GetCache[string, string](mgr, "users", WithDisableL2[string, string]())

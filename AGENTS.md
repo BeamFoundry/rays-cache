@@ -99,7 +99,7 @@ rays:
 ### `CacheManager`, `GetCache`, and `CacheRef`
 - Blank-importing `_ "github.com/BeamFoundry/rays-cache"` registers `CacheManager` (backed by `*cache.DefaultCacheManager`) and a `PreDestroy` shutdown hook (`CacheLifecycleHook`).
 - `cache.GetCache[K, V](mgr, name, opts...)` resolves YAML config, codec, L2 store, listeners, clock, and invalidation bus, creates the cache if absent, or returns the existing cache after checking type compatibility **and** L1-only compatibility (`WithDisableL2` cannot silently reuse an L2-enabled cache).
-- Embed `cache.CacheRefs` on any Rays Beam to auto-bind `cache.CacheRef[K, V]` fields tagged with `@:"Cache{Name=users,TTL=5m,TTI=1m,L1Only=true}"` (or `@:"Cache"` to default to the field name, and bare `L1Only` flag `@:"Cache{Name=users,L1Only}"`).
+- Embed `cache.CacheRefs` on any Rays Beam to auto-bind `cache.CacheRef[K, V]` fields tagged with `@:"Cache{Name=users,TTL=5m,TTI=1m,L1Only=true}"` (or `@:"Cache"` to default to the field name, bare `L1Only` flag `@:"Cache{Name=users,L1Only}"`, `${path:default}` placeholders, or direct YAML config object binding `@:"Cache${app.cache.users}{L1Only}"`). `BindCacheRefs` parses and validates every `CacheRef` field via Rays `DefaultTypeCache.BindMember` (enforcing `gte=0` on `TTL`/`TTI` and ignoring non-`CacheRef` fields) in a first pass before resolving or registering any cache, so a malformed tag leaves `parent` and `manager` untouched.
 
 ### `TieredCache[K, V]` Guarantees
 - **Sharded L1**: Each shard enforces its share of `MaxEntries` and `MaxCost` without exceeding aggregate budgets (`sum(shardLimits) <= MaxEntries/MaxCost`), uses overflow-safe cost accounting, and caps TTI sliding expiry at the absolute TTL deadline.
@@ -145,12 +145,12 @@ Custom policies:
 ## 7. Repository Caching (`pkg/repo`)
 
 Designed to be embedded by `rays-orm` and `rays-data-mongo`:
-- **Opt-in marker**: Embed `Cacheable` with optional tags: `Name`, `QueryRegion`, `L2`, `TTL`, `TTI`, `L1Only`, `TxAware` (default `true`), `CacheNil`, `CloneMode` (default `AUTO`), `SaveMode` (default `AUTO`: updates entity cache immediately outside transactions and invalidates entity keys on `AfterCommit` inside transactions; `UPDATE` always sets captured snapshots; `INVALIDATE` always deletes entity keys).
-- **Field directives** in `@:"..."` struct tag (strict PascalCase parameter names matching Go exported struct fields and `Cacheable` tags; explicit `Name=...` is required rather than bare positional names):
-  - `@:"Cache{Name=...,TTL=2m,TTI=30s,CacheNil=true,L1Only=true,Region=...,Key=...,BypassTx=true}"` (also supports PascalCase bare boolean flags `L1Only`, `CacheNil`, `BypassTx`, `Skip`, `Evict`, `EvictAll`)
+- **Opt-in marker**: Embed `Cacheable` parsed via Rays `DefaultTypeCache.BindAnnotationForInterface[Cacheable]` (supporting direct Go tags, `@:"..."` shorthand, `${path:default}` placeholders, and direct YAML config objects `@:"${app.cache.users}"`) with optional properties: `Name`, `QueryRegion`, `L2`, `TTL` (`gte=0`), `TTI` (`gte=0`), `L1Only`, `TxAware` (default `true`), `CacheNil`, `CloneMode` (default `AUTO`), `SaveMode` (default `AUTO`: updates entity cache immediately outside transactions and invalidates entity keys on `AfterCommit` inside transactions; `UPDATE` always sets captured snapshots; `INVALIDATE` always deletes entity keys).
+- **Field directives** in `@:"..."` struct tag, parsed via Rays `DefaultTypeCache.BindMember` (strict PascalCase parameter names matching Go exported struct fields and `Cacheable` tags; explicit `Name=...` is required; `${path:default}` placeholders and direct YAML config objects `@:"Cache${...}{...}"` are supported; multiple directives in `@:"..."` are comma-separated):
+  - `@:"Cache{Name=...,TTL=2m,TTI=30s,CacheNil=true,L1Only=true,Region=...,Key=...,BypassTx=true}"` (also supports PascalCase bare boolean flags `L1Only`, `CacheNil`, `BypassTx`, `Skip`, `Evict`, `EvictAll`; `TTL`/`TTI` validated `gte=0`)
   - `@:"CacheSkip"` (or `@:"Cache{Skip=true}"`)
-  - `@:"CacheEvict{Name=...,Key=...,Region=...,All=true,BypassTx=true}"` (also supports bare flags `All`, `BypassTx`)
-  - Unclosed braces on known directives are rejected with `CacheTagError`.
+  - `@:"CacheEvict{Name=...,Key=...,Region=...,All=true,BypassTx=true}"` (repeatable on a single field, e.g. `@:"CacheEvict{Key=Q1},CacheEvict{Key=Q2}"`; also supports bare flags `All`, `BypassTx`)
+  - Syntax errors (e.g. unclosed braces, empty entries), validation failures, and conflicting directives (`CacheSkip` + `Cache`, `CacheSkip` + `CacheEvict`, `Cache` + `CacheEvict`, or `Cache{Skip,Evict}` / `Cache{Skip,EvictAll}`) fail fast with `CacheTagError` (wrapping Rays's underlying `AnnotationTagError` / `ValidationError` when applicable).
 - **`RepositoryCache[T, K]`**:
   - `FindById`, `ExistsById`, `Save`, `SaveAll`, `Delete`, `DeleteById`, `InvalidateQueries`, `InvalidateAll`.
   - Captures deep-copied entity snapshots and IDs before deferring callbacks so caller mutations cannot corrupt queued cache writes.
