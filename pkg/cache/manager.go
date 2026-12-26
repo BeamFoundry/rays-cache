@@ -446,7 +446,8 @@ func BindCacheRefs(parent any, manager CacheManager) Error {
 
 	for i := range rt.NumField() {
 		field := rt.Field(i)
-		if _, ok := field.Tag.Lookup("@"); !ok {
+		atTag, ok := field.Tag.Lookup("@")
+		if !ok {
 			continue
 		}
 		fv := elem.Field(i)
@@ -456,6 +457,9 @@ func BindCacheRefs(parent any, manager CacheManager) Error {
 		binder, isBinder := fv.Addr().Interface().(cacheRefBinder)
 		if !isBinder {
 			continue
+		}
+		if caseErr := rejectCaseVariantCacheDirective(atTag, field.Name); caseErr != nil {
+			return caseErr
 		}
 		var tagSpec cacheRefTagSpec
 		matched, err := DefaultTypeCache.BindMember(&field, "Cache", &tagSpec)
@@ -505,4 +509,22 @@ type cacheRefSpec struct {
 	hasTTL bool
 	hasTTI bool
 	l1Only bool
+}
+
+func rejectCaseVariantCacheDirective(atTag, fieldName string) Error {
+	annos, err := ParseAtTagRaw(atTag)
+	if err != nil {
+		return NewCacheWrappedError(CacheTagErrorName, err, "field", fieldName)
+	}
+	for _, ann := range annos {
+		if strings.EqualFold(ann.Name, "Cache") && ann.Name != "Cache" {
+			return NewCacheError(
+				CacheTagErrorName,
+				"invalid Cache directive casing; expected exact PascalCase \"Cache\"",
+				"field", fieldName,
+				"directive", ann.Name,
+			)
+		}
+	}
+	return nil
 }

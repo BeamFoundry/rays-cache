@@ -211,43 +211,44 @@ func (r *RepositoryCache[T, K]) wrapEvictFunc(
 	fieldMeta *FieldCacheMetadata,
 	baseFn func([]reflect.Value) []reflect.Value,
 ) (func([]reflect.Value) []reflect.Value, Error) {
-	rawTargets := fieldMeta.Evicts
-	if len(rawTargets) == 0 {
-		rawTargets = []FieldEvictMetadata{{
-			Name:     fieldMeta.Name,
-			Region:   fieldMeta.Region,
-			Key:      fieldMeta.Key,
-			All:      fieldMeta.Mode == FieldCacheEvictAll,
-			BypassTx: fieldMeta.BypassTx,
-		}}
+	var rawTargets []FieldCacheMetadata
+	if len(fieldMeta.Evicts) == 0 {
+		// Preserve full field metadata (including L1Only, TTL, TTI) for inline @:"Cache{Evict/EvictAll,...}" directives.
+		rawTargets = []FieldCacheMetadata{*fieldMeta}
+	} else {
+		rawTargets = make([]FieldCacheMetadata, len(fieldMeta.Evicts))
+		for i, em := range fieldMeta.Evicts {
+			mode := FieldCacheEvict
+			if em.All {
+				mode = FieldCacheEvictAll
+			}
+			rawTargets[i] = FieldCacheMetadata{
+				Name:     em.Name,
+				Region:   em.Region,
+				Key:      em.Key,
+				BypassTx: em.BypassTx,
+				Mode:     mode,
+			}
+		}
 	}
 
 	targets := make([]resolvedEvictTarget, 0, len(rawTargets))
-	for _, em := range rawTargets {
-		targetMeta := FieldCacheMetadata{
-			Name:     em.Name,
-			Region:   em.Region,
-			Key:      em.Key,
-			BypassTx: em.BypassTx,
-			Mode:     FieldCacheEvict,
-		}
-		if em.All {
-			targetMeta.Mode = FieldCacheEvictAll
-		}
+	for i := range rawTargets {
+		targetMeta := rawTargets[i]
 		qc, err := r.queryCacheFor(&targetMeta)
 		if err != nil {
 			return nil, err
 		}
 		keyPrefix := field.Name
-		if em.Key != "" {
-			keyPrefix = em.Key
+		if targetMeta.Key != "" {
+			keyPrefix = targetMeta.Key
 		}
 		targets = append(targets, resolvedEvictTarget{
 			qc:        qc,
 			keyPrefix: keyPrefix,
 			meta:      targetMeta,
-			all:       em.All,
-			txAware:   r.meta.TxAware && !em.BypassTx,
+			all:       targetMeta.Mode == FieldCacheEvictAll,
+			txAware:   r.meta.TxAware && !targetMeta.BypassTx,
 		})
 	}
 

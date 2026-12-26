@@ -138,7 +138,7 @@ func ParseRepoMetadata(repoType reflect.Type, defaultName string) (RepoMetadata,
 	spec := cacheableTagSpec{
 		TxAware: true,
 	}
-	present, err := DefaultTypeCache.BindAnnotationForInterface[Cacheable](repoType, &spec)
+	present, err := bindCacheableAnnotation(repoType, &spec)
 	if err != nil {
 		return RepoMetadata{}, NewCacheWrappedError(CacheTagErrorName, err, "type", repoType.String())
 	}
@@ -200,8 +200,12 @@ func ParseFieldCacheTag(field *reflect.StructField) (FieldCacheMetadata, Error) 
 	meta := FieldCacheMetadata{
 		Mode: FieldCacheDefault,
 	}
-	if _, ok := field.Tag.Lookup("@"); !ok {
+	atTag, ok := field.Tag.Lookup("@")
+	if !ok {
 		return meta, nil
+	}
+	if caseErr := rejectCaseVariantDirectives(atTag, field.Name, directiveCache, directiveCacheSkip, directiveCacheEvict); caseErr != nil {
+		return FieldCacheMetadata{}, caseErr
 	}
 
 	hasSkip, err := DefaultTypeCache.BindMember(field, directiveCacheSkip, nil)
@@ -299,6 +303,61 @@ func applyCacheFieldSpec(fieldName string, spec *cacheFieldTagSpec, meta *FieldC
 		meta.Mode = FieldCacheEvictAll
 	case spec.Evict:
 		meta.Mode = FieldCacheEvict
+	}
+	return nil
+}
+
+func bindCacheableAnnotation(repoType reflect.Type, spec *cacheableTagSpec) (bool, Error) {
+	return bindCacheableRecursive(repoType, spec, map[reflect.Type]struct{}{})
+}
+
+func bindCacheableRecursive(structType reflect.Type, spec *cacheableTagSpec, visited map[reflect.Type]struct{}) (bool, Error) {
+	if _, seen := visited[structType]; seen {
+		return false, nil
+	}
+	visited[structType] = struct{}{}
+
+	present, err := DefaultTypeCache.BindAnnotationForInterface[Cacheable](structType, spec)
+	if err != nil || present {
+		return present, err
+	}
+
+	for field := range structType.Fields() {
+		if !field.Anonymous {
+			continue
+		}
+		ft := field.Type
+		if ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if ft.Kind() != reflect.Struct {
+			continue
+		}
+		found, recErr := bindCacheableRecursive(ft, spec, visited)
+		if recErr != nil || found {
+			return found, recErr
+		}
+	}
+	return false, nil
+}
+
+func rejectCaseVariantDirectives(atTag, fieldName string, expected ...string) Error {
+	annos, err := ParseAtTagRaw(atTag)
+	if err != nil {
+		return NewCacheWrappedError(CacheTagErrorName, err, "field", fieldName)
+	}
+	for _, ann := range annos {
+		for _, want := range expected {
+			if strings.EqualFold(ann.Name, want) && ann.Name != want {
+				return NewCacheError(
+					CacheTagErrorName,
+					"invalid cache directive casing; expected exact PascalCase directive name",
+					"field", fieldName,
+					"directive", ann.Name,
+					"expected", want,
+				)
+			}
+		}
 	}
 	return nil
 }

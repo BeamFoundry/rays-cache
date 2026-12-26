@@ -692,7 +692,14 @@ var _ = Describe("Tiered Cache, L1, Singleflight, WriteBehind, Clone, and Manage
 
 			mgr := cache.NewCacheManager(
 				&cache.ManagerConfig{
-					NamedConfigs: map[string]CacheConfig{"users": named},
+					NamedConfigs: map[string]CacheConfig{
+						"users":           named,
+						"custom":          named,
+						"bareL1":          named,
+						"Implicit":        named,
+						"cfg-placeholder": named,
+						"cfg-object":      named,
+					},
 				},
 				map[string]L2StoreEngine{
 					"fake": fakeL2Engine{store: l2},
@@ -744,9 +751,13 @@ var _ = Describe("Tiered Cache, L1, Singleflight, WriteBehind, Clone, and Manage
 			svc := &sampleService{}
 			Expect(cache.BindCacheRefs(svc, mgr)).NotTo(HaveOccurred())
 			Expect(svc.Users.Cache()).To(BeIdenticalTo(c1))
-			Expect(svc.Custom.Cache()).NotTo(BeNil())
-			Expect(svc.BareL1.Cache()).NotTo(BeNil())
+			Expect(svc.Users.Cache().(*cache.TieredCache[string, string]).HasL2()).To(BeTrue())
 			Expect(svc.Implicit.Cache()).NotTo(BeNil())
+			Expect(svc.Implicit.Cache().(*cache.TieredCache[string, string]).HasL2()).To(BeTrue())
+			Expect(svc.Custom.Cache()).NotTo(BeNil())
+			Expect(svc.Custom.Cache().(*cache.TieredCache[string, string]).HasL2()).To(BeFalse())
+			Expect(svc.BareL1.Cache()).NotTo(BeNil())
+			Expect(svc.BareL1.Cache().(*cache.TieredCache[string, string]).HasL2()).To(BeFalse())
 
 			// BindCacheRefs validation errors
 			Expect(cache.BindCacheRefs(nil, mgr)).To(HaveOccurred())
@@ -807,6 +818,20 @@ var _ = Describe("Tiered Cache, L1, Singleflight, WriteBehind, Clone, and Manage
 			}
 			Expect(cache.BindCacheRefs(&emptyEntryService{}, mgr)).To(HaveOccurred())
 
+			type upperCaseDirectiveService struct {
+				C cache.CacheRef[string, string] `@:"CACHE{Name=users}"`
+			}
+			caseErr := cache.BindCacheRefs(&upperCaseDirectiveService{}, mgr)
+			Expect(caseErr).To(HaveOccurred())
+			Expect(caseErr.Name()).To(Equal(CacheTagErrorName))
+
+			type lowerCaseDirectiveService struct {
+				C cache.CacheRef[string, string] `@:"cache{Name=users}"`
+			}
+			caseErr = cache.BindCacheRefs(&lowerCaseDirectiveService{}, mgr)
+			Expect(caseErr).To(HaveOccurred())
+			Expect(caseErr.Name()).To(Equal(CacheTagErrorName))
+
 			// Non-CacheRef fields with repository @:"Cache{...}" directives are ignored by BindCacheRefs
 			type mixedRepoAndRefService struct {
 				FindByEmail func(string) string            `@:"Cache{Skip}"`
@@ -853,6 +878,7 @@ var _ = Describe("Tiered Cache, L1, Singleflight, WriteBehind, Clone, and Manage
 			Expect(cache.BindCacheRefs(cfgSvc, mgr)).NotTo(HaveOccurred())
 			Expect(cfgSvc.Placeholder.Cache()).NotTo(BeNil())
 			Expect(cfgSvc.Placeholder.Cache().Name()).To(Equal("cfg-placeholder"))
+			Expect(cfgSvc.Placeholder.Cache().(*cache.TieredCache[string, string]).HasL2()).To(BeTrue())
 			Expect(cfgSvc.ConfigObj.Cache()).NotTo(BeNil())
 			Expect(cfgSvc.ConfigObj.Cache().Name()).To(Equal("cfg-object"))
 			Expect(cfgSvc.ConfigObj.Cache().(*cache.TieredCache[string, string]).HasL2()).To(BeFalse())
