@@ -615,7 +615,9 @@ var _ = Describe("Valkey L2Store Driver", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Name()).To(Equal(messaging.MessagingClosedErrorName))
 
-		// Cover removeDedicateWaiter returning false + late-handoff release
+		// Cover removeDedicateWaiter returning false + async late-handoff release deterministically:
+		// cancel the context while the popped waiter channel is still empty so ctx.Done() always wins select,
+		// then send the late binding after acquireDedicated returns and verify async release.
 		lateFake := newFakeValkeyClient()
 		lateStore := NewStoreWithClient("late", lateFake)
 		latePS := lateStore.PubSub().(*valkeyPubSub)
@@ -623,6 +625,7 @@ var _ = Describe("Valkey L2Store Driver", func() {
 		latePS.mu.Lock()
 		latePS.dedicateActive = true // prevent runDedicate so we can simulate a popped waiter cleanly
 		latePS.mu.Unlock()
+		poppedWaiter := make(chan chan dedicatedBinding, 1)
 		go func() {
 			Eventually(func() int {
 				latePS.mu.Lock()
@@ -634,13 +637,32 @@ var _ = Describe("Valkey L2Store Driver", func() {
 			latePS.dedicateWaiters = nil
 			latePS.dedicateActive = false
 			latePS.mu.Unlock()
+			poppedWaiter <- w
 			cancelAlready()
-			w <- dedicatedBinding{release: func() { lateFake.releasedPool.Add(1) }}
 		}()
 		_, err = latePS.acquireDedicated(alreadyCanceled, "late-drain")
 		Expect(err).To(HaveOccurred())
+		var lateW chan dedicatedBinding
+		Eventually(poppedWaiter, time.Second).Should(Receive(&lateW))
+		lateW <- dedicatedBinding{release: func() { lateFake.releasedPool.Add(1) }}
 		Eventually(lateFake.releasedPool.Load, time.Second).Should(Equal(int32(1)))
 		Expect(lateStore.Close()).NotTo(HaveOccurred())
+
+		// Deterministically cover watch() returning when subscription is canceled after receiving hookDone error
+		watchCtx, watchCancel := context.WithCancel(ctx)
+		watchSub := &valkeySubscription{
+			parent: latePS,
+			ctx:    watchCtx,
+			cancel: watchCancel,
+			done:   make(chan struct{}),
+			topic:  "watch-cancel",
+		}
+		hookCh := make(chan error)
+		go watchSub.watch(hookCh)
+		hookCh <- errors.New("dropped before cancel")
+		watchCancel()
+		close(hookCh)
+		Eventually(watchSub.done, time.Second).Should(BeClosed())
 
 		// 2. Dropped dedicated connection triggers automatic resubscribe with backoff
 		reconnFake := newFakeValkeyClient()

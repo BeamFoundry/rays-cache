@@ -82,9 +82,12 @@ func (p *valkeyPubSub) acquireDedicated(ctx context.Context, topic string) (dedi
 		removed := removeDedicateWaiter(&p.dedicateWaiters, waiter)
 		p.mu.Unlock()
 		if !removed {
-			// runDedicate already popped this waiter and sent the connection into its buffered channel.
-			res := <-waiter
-			res.release()
+			// runDedicate already popped this waiter and will send the connection into its buffered channel;
+			// drain and release asynchronously so canceled callers return immediately even if cleanup blocks.
+			go func() {
+				res := <-waiter
+				res.release()
+			}()
 		}
 		return dedicatedBinding{}, messaging.NewMessagingWrappedError(messaging.MessagingSubscribeErrorName, ctx.Err(), "store", p.name, "topic", topic)
 	}
@@ -451,7 +454,10 @@ func (s *valkeySubscription) Close() Error {
 
 		s.cancel()
 		if dc, release := s.closeAndDetach(); dc != nil {
-			unsubscribeAndRelease(dc, release, s.topic)
+			// Run teardown asynchronously so calling Close from inside a Valkey OnMessage handler
+			// (which runs on the dedicated reader goroutine) returns immediately without blocking
+			// the reader that processes UNSUBSCRIBE / CleanSubscriptions responses.
+			go unsubscribeAndRelease(dc, release, s.topic)
 		}
 	})
 	return nil
