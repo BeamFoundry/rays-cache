@@ -240,6 +240,12 @@ type InvalidationBus interface {
 	Close() Error
 }
 
+// InvalidationBusAware is optionally implemented by an [UntypedCache] registered on [CacheManager]
+// to declare which [InvalidationBus] route it is enrolled on for route-scoped remote invalidation.
+type InvalidationBusAware interface {
+	InvalidationBus() InvalidationBus
+}
+
 // UntypedCache exposes key-type-erased administrative and invalidation operations registered in [CacheManager].
 type UntypedCache interface {
 	Name() string

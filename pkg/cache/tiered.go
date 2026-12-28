@@ -1230,7 +1230,8 @@ func (c *TieredCache[K, V]) emitClear(ctx context.Context, tier CacheTier, reaso
 	}
 }
 
-func (c *TieredCache[K, V]) invalidationBusRef() InvalidationBus {
+// InvalidationBus returns the [InvalidationBus] this cache is enrolled on (or nil if none).
+func (c *TieredCache[K, V]) InvalidationBus() InvalidationBus {
 	return c.invalidationBus
 }
 

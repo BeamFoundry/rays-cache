@@ -25,10 +25,12 @@ type valkeyPubSub struct {
 	client           vk.Client
 	subs             map[*valkeySubscription]struct{}
 	name             string
+	dedicateWaiters  []chan dedicatedBinding
 	subscribeTimeout time.Duration
 	reconnectBase    time.Duration
 	reconnectMax     time.Duration
 	mu               sync.Mutex
+	dedicateActive   bool
 	closed           bool
 }
 
@@ -51,28 +53,81 @@ type dedicatedBinding struct {
 	hookDone <-chan error
 }
 
-// acquireDedicated bounds valkey-go's context-unaware Client.Dedicate() call against ctx.
-// If ctx expires before Dedicate() returns, the eventual dedicated connection is immediately
-// released in the background so no pool slot is leaked.
+// acquireDedicated bounds valkey-go's context-unaware Client.Dedicate() call against ctx
+// while ensuring at most ONE goroutine per adapter blocks in Client.Dedicate() at a time.
+// If all waiters time out or the adapter closes before Dedicate() returns, the eventual
+// dedicated connection is immediately released so no pool slot or goroutine is leaked.
 func (p *valkeyPubSub) acquireDedicated(ctx context.Context, topic string) (dedicatedBinding, Error) {
 	if err := ctx.Err(); err != nil {
 		return dedicatedBinding{}, messaging.NewMessagingWrappedError(messaging.MessagingSubscribeErrorName, err, "store", p.name, "topic", topic)
 	}
-	ch := make(chan dedicatedBinding, 1)
-	go func() {
-		client, cancel := p.client.Dedicate()
-		ch <- dedicatedBinding{dc: client, release: cancel}
-	}()
+	waiter := make(chan dedicatedBinding, 1)
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return dedicatedBinding{}, messaging.NewMessagingError(messaging.MessagingClosedErrorName, "valkey pubsub is closed", "store", p.name)
+	}
+	p.dedicateWaiters = append(p.dedicateWaiters, waiter)
+	if !p.dedicateActive {
+		p.dedicateActive = true
+		go p.runDedicate()
+	}
+	p.mu.Unlock()
+
 	select {
-	case res := <-ch:
+	case res := <-waiter:
 		return res, nil
 	case <-ctx.Done():
-		go func() {
-			res := <-ch
+		p.mu.Lock()
+		removed := removeDedicateWaiter(&p.dedicateWaiters, waiter)
+		p.mu.Unlock()
+		if !removed {
+			// runDedicate already popped this waiter and sent the connection into its buffered channel.
+			res := <-waiter
 			res.release()
-		}()
+		}
 		return dedicatedBinding{}, messaging.NewMessagingWrappedError(messaging.MessagingSubscribeErrorName, ctx.Err(), "store", p.name, "topic", topic)
 	}
+}
+
+func (p *valkeyPubSub) runDedicate() {
+	for {
+		client, cancel := p.client.Dedicate()
+		res := dedicatedBinding{dc: client, release: cancel}
+
+		p.mu.Lock()
+		if p.closed || len(p.dedicateWaiters) == 0 {
+			p.dedicateActive = false
+			p.mu.Unlock()
+			res.release()
+			return
+		}
+		waiter := p.dedicateWaiters[0]
+		p.dedicateWaiters = p.dedicateWaiters[1:]
+		keepGoing := len(p.dedicateWaiters) > 0
+		if !keepGoing {
+			p.dedicateActive = false
+		}
+		p.mu.Unlock()
+
+		waiter <- res
+		if !keepGoing {
+			return
+		}
+	}
+}
+
+func removeDedicateWaiter(waiters *[]chan dedicatedBinding, target chan dedicatedBinding) bool {
+	list := *waiters
+	for i, w := range list {
+		if w == target {
+			copy(list[i:], list[i+1:])
+			list[len(list)-1] = nil
+			*waiters = list[:len(list)-1]
+			return true
+		}
+	}
+	return false
 }
 
 func (p *valkeyPubSub) bindDedicated(ctx context.Context, sub *valkeySubscription) (dedicatedBinding, Error) {

@@ -99,6 +99,43 @@ type nonComparablePubSub struct {
 	uncomparable []int //nolint:unused // Intentionally makes struct non-comparable for map-key guard test
 }
 
+// wrapperOverInterface has a statically comparable struct type, but its embedded interface
+// can hold a non-comparable dynamic value (so reflect.Type.Comparable() is true while
+// reflect.Value.Comparable() is false).
+type wrapperOverInterface struct {
+	messaging.PubSub
+}
+
+type nonComparableCustomBus struct {
+	inner *cachetesting.RecordingInvalidationBus
+	extra []int //nolint:unused // Intentionally non-comparable value-receiver InvalidationBus
+}
+
+func (b nonComparableCustomBus) Publish(ctx context.Context, ev *InvalidationEvent) Error {
+	return b.inner.Publish(ctx, ev)
+}
+
+func (b nonComparableCustomBus) Subscribe(h func(context.Context, *InvalidationEvent) Error) Error {
+	return b.inner.Subscribe(h)
+}
+
+func (b nonComparableCustomBus) Close() Error {
+	return b.inner.Close()
+}
+
+type externalAwareCache struct {
+	bus InvalidationBus
+	stubUntypedCache
+	cleared atomic.Int32
+}
+
+func (c *externalAwareCache) InvalidationBus() InvalidationBus { return c.bus }
+
+func (c *externalAwareCache) ApplyRemoteInvalidation(_ context.Context, _ *InvalidationEvent) Error {
+	c.cleared.Add(1)
+	return nil
+}
+
 var _ = Describe("MessagingInvalidationBus & Per-Cache Bus Resolution", func() {
 	It("covers MessagingInvalidationBus construction, publish/subscribe, malformed payloads, concurrent close, and error paths", func() {
 		ctx := context.Background()
@@ -557,6 +594,39 @@ var _ = Describe("MessagingInvalidationBus & Per-Cache Bus Resolution", func() {
 		Expect(cCustom.Get(ctx, "k")).To(Equal(OptionalEmpty[string]()))
 		Expect(cLocalOnly.Get(ctx, "k")).To(Equal(OptionalOf("vl")))
 
+		// External UntypedCache implementing exported InvalidationBusAware receives bus-scoped invalidations
+		// whether enrolled via mgr.InvalidationBus() or via the original comparable bus value directly!
+		extViaMgr := &externalAwareCache{name: "ext-mgr", bus: customMgr.InvalidationBus().OrElse(nil)}
+		extViaRaw := &externalAwareCache{name: "ext-raw", bus: customFanOut}
+		extOtherBus := &externalAwareCache{name: "ext-other", bus: cachetesting.NewRecordingInvalidationBus(false)}
+		Expect(customMgr.Register(extViaMgr)).NotTo(HaveOccurred())
+		Expect(customMgr.Register(extViaRaw)).NotTo(HaveOccurred())
+		Expect(customMgr.Register(extOtherBus)).NotTo(HaveOccurred())
+		Expect(customFanOut.Publish(ctx, &InvalidationEvent{
+			InstanceID: "other-peer",
+			Action:     InvalidationActions.CLEAR,
+			Reason:     InvalidationReasons.CLEAR,
+		})).NotTo(HaveOccurred())
+		Expect(extViaMgr.cleared.Load()).To(Equal(int32(1)))
+		Expect(extViaRaw.cleared.Load()).To(Equal(int32(1)))
+		Expect(extOtherBus.cleared.Load()).To(Equal(int32(0)))
+
+		// Non-comparable custom InvalidationBus value still delivers events to its enrolled caches via manager-owned handle!
+		ncInner := cachetesting.NewRecordingInvalidationBus(true)
+		ncMgr := cache.NewCacheManager(&cache.ManagerConfig{InstanceID: "nc-node"}, nil, nil, OptionalOf[InvalidationBus](nonComparableCustomBus{inner: ncInner}), clk, logger)
+		defer func() { Expect(ncMgr.Close()).NotTo(HaveOccurred()) }()
+		Expect(ncMgr.SubscribeInvalidation()).NotTo(HaveOccurred())
+		cNC, err := cache.GetCache[string, string](ncMgr, "ncCache")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cNC.Set(ctx, "k", "v")).NotTo(HaveOccurred())
+		Expect(ncInner.Publish(ctx, &InvalidationEvent{
+			InstanceID: "nc-peer",
+			CacheName:  "ncCache",
+			Action:     InvalidationActions.CLEAR,
+			Reason:     InvalidationReasons.CLEAR,
+		})).NotTo(HaveOccurred())
+		Expect(cNC.Get(ctx, "k")).To(Equal(OptionalEmpty[string]()))
+
 		// 2. Transport-identity bus keying: two distinct native stores with the SAME Name() get distinct buses!
 		psStore1 := messaging.NewFakePubSub()
 		psStore2 := messaging.NewFakePubSub()
@@ -588,12 +658,20 @@ var _ = Describe("MessagingInvalidationBus & Per-Cache Bus Resolution", func() {
 		Expect(c2A.Set(ctx, "x", "new")).NotTo(HaveOccurred())
 		Expect(c2B.Get(ctx, "x")).To(Equal(OptionalOf("new")))
 
-		// Non-comparable messaging.PubSub struct value works without panicking on map lookup
+		// Non-comparable messaging.PubSub struct value AND statically comparable wrapper holding a non-comparable value
+		// both route safely through unkeyedBuses without panicking on map lookup!
 		nonCompStore := &fakeNativeL2Store{
 			FakeL2Store: cachetesting.NewFakeL2Store("noncomp:primary", clk),
 			ps:          nonComparablePubSub{PubSub: psStore1},
 		}
 		_, err = cache.GetCache[string, string](mgrID1, "noncomp-cache", WithL2Store[string, string](nonCompStore))
+		Expect(err).NotTo(HaveOccurred())
+
+		wrappedNonCompStore := &fakeNativeL2Store{
+			FakeL2Store: cachetesting.NewFakeL2Store("wrapped-noncomp:primary", clk),
+			ps:          wrapperOverInterface{PubSub: nonComparablePubSub{PubSub: psStore1}},
+		}
+		_, err = cache.GetCache[string, string](mgrID1, "wrapped-noncomp-cache", WithL2Store[string, string](wrappedNonCompStore))
 		Expect(err).NotTo(HaveOccurred())
 
 		// 3. Explicit WithKeyPrefix("") normalizes to defaultKeyPrefix ("rays:cache") for both cache and invalidation topic
@@ -655,13 +733,14 @@ var _ = Describe("MessagingInvalidationBus & Per-Cache Bus Resolution", func() {
 		Expect(subCalls.Load()).To(Equal(int32(1)))
 
 		// Coalesced Subscribe failure respects waiter's FailMode (FAIL_OPEN -> empty, FAIL_CLOSED -> error)
+		var failEnterOnce sync.Once
 		failEntered := make(chan struct{})
 		failRelease := make(chan struct{})
 		failGatePS := &hookablePubSub{
 			PubSub: psPfx,
 			subErr: NewCacheError(CacheErrorName, "sub err"),
 			onSubscribe: func(_ context.Context) {
-				close(failEntered)
+				failEnterOnce.Do(func() { close(failEntered) })
 				<-failRelease
 			},
 		}
@@ -699,12 +778,13 @@ var _ = Describe("MessagingInvalidationBus & Per-Cache Bus Resolution", func() {
 		Expect(wClosedErr).To(HaveOccurred())
 
 		// Concurrent manager Close does NOT deadlock while Subscribe is blocked, and aborts waiters + late finisher!
+		var closeEnterOnce sync.Once
 		closeEntered := make(chan struct{})
 		closeRelease := make(chan struct{})
 		closeGatePS := &hookablePubSub{
 			PubSub: psPfx,
 			onSubscribe: func(_ context.Context) {
-				close(closeEntered)
+				closeEnterOnce.Do(func() { close(closeEntered) })
 				<-closeRelease
 			},
 		}
@@ -731,6 +811,38 @@ var _ = Describe("MessagingInvalidationBus & Per-Cache Bus Resolution", func() {
 		Expect(leaderErr.Name()).To(Equal(CacheClosedErrorName))
 		Expect(waiterErr).To(HaveOccurred())
 		Expect(waiterErr.Name()).To(Equal(CacheClosedErrorName))
+
+		// Shutdown canceling a context-aware Subscribe preserves CacheClosedError even under FAIL_OPEN!
+		var cancelEnterOnce sync.Once
+		cancelEntered := make(chan struct{})
+		cancelGatePS := &hookablePubSub{
+			PubSub: psPfx,
+			subErr: NewCacheError(CacheErrorName, "ctx canceled"),
+			onSubscribe: func(sctx context.Context) {
+				cancelEnterOnce.Do(func() { close(cancelEntered) })
+				<-sctx.Done()
+			},
+		}
+		cancelGateMP := &fakeMessagingProvider{brokers: map[string]messaging.PubSub{"default": cancelGatePS}}
+		cancelGateMgr := cache.NewCacheManager(&cache.ManagerConfig{}, nil, nil, OptionalEmpty[InvalidationBus](), clk, logger, cache.WithMessagingProvider(cancelGateMP))
+		var openShutdownLeaderErr, openShutdownWaiterErr Error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, openShutdownLeaderErr = cancelGateMgr.ResolveInvalidationBus(&openCfg, "shutdown-open", OptionalEmpty[L2Store]())
+		}()
+		Eventually(cancelEntered, time.Second).Should(BeClosed())
+		go func() {
+			defer wg.Done()
+			_, openShutdownWaiterErr = cancelGateMgr.ResolveInvalidationBus(&openCfg, "shutdown-open", OptionalEmpty[L2Store]())
+		}()
+		time.Sleep(15 * time.Millisecond)
+		Expect(cancelGateMgr.Close()).NotTo(HaveOccurred())
+		wg.Wait()
+		Expect(openShutdownLeaderErr).To(HaveOccurred())
+		Expect(openShutdownLeaderErr.Name()).To(Equal(CacheClosedErrorName))
+		Expect(openShutdownWaiterErr).To(HaveOccurred())
+		Expect(openShutdownWaiterErr.Name()).To(Equal(CacheClosedErrorName))
 	})
 })
 

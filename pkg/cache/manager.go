@@ -45,6 +45,10 @@ type ManagerConfig struct {
 	Defaults     CacheConfig
 }
 
+type enrolledInvalidationBus struct {
+	InvalidationBus
+}
+
 type managedBusKey struct {
 	transport any
 	topic     string
@@ -114,6 +118,9 @@ func NewCacheManager(
 	maps.Copy(named, cfg.NamedConfigs)
 	engines := make(map[string]L2StoreEngine, len(l2Engines))
 	maps.Copy(engines, l2Engines)
+	if rawBus, ok := bus.Get(); ok && rawBus != nil {
+		bus = OptionalOf[InvalidationBus](&enrolledInvalidationBus{InvalidationBus: rawBus})
+	}
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	mgr := &DefaultCacheManager{
 		defaults:        defaults,
@@ -271,7 +278,7 @@ func (m *DefaultCacheManager) getOrCreateManagedBus(
 		return OptionalEmpty[InvalidationBus](), err
 	}
 
-	comparableTransport := reflect.TypeOf(ps).Comparable()
+	comparableTransport := reflect.ValueOf(ps).Comparable()
 	key := managedBusKey{transport: ps, topic: topic}
 
 	var pending *pendingManagedBus
@@ -297,7 +304,7 @@ func (m *DefaultCacheManager) getOrCreateManagedBus(
 				return OptionalEmpty[InvalidationBus](), NewCacheError(CacheClosedErrorName, "cache manager is closed")
 			}
 			if inflight.err != nil {
-				if failMode == FailModes.FAIL_CLOSED {
+				if inflight.err.Name() == CacheClosedErrorName || failMode == FailModes.FAIL_CLOSED {
 					return OptionalEmpty[InvalidationBus](), inflight.err
 				}
 				return OptionalEmpty[InvalidationBus](), nil
@@ -326,6 +333,15 @@ func (m *DefaultCacheManager) getOrCreateManagedBus(
 		//nolint:errcheck // Best-effort cleanup of failed subscription
 		_ = bus.Close()
 		m.busMu.Lock()
+		m.mu.RLock()
+		closedNow := m.closed
+		m.mu.RUnlock()
+		if closedNow {
+			closedErr := NewCacheError(CacheClosedErrorName, "cache manager is closed")
+			finishPending(nil, closedErr)
+			m.busMu.Unlock()
+			return OptionalEmpty[InvalidationBus](), closedErr
+		}
 		finishPending(nil, subErr)
 		m.busMu.Unlock()
 		if failMode == FailModes.FAIL_CLOSED {
@@ -511,24 +527,30 @@ func (m *DefaultCacheManager) applyRemoteInvalidationFrom(
 	return nil
 }
 
-type invalidationBusAware interface {
-	invalidationBusRef() InvalidationBus
-}
-
 func cacheMatchesSourceBus(c UntypedCache, sourceBus InvalidationBus) bool {
 	if sourceBus == nil {
 		return true
 	}
-	aware, ok := c.(invalidationBusAware)
+	aware, ok := c.(InvalidationBusAware)
 	if !ok {
 		return false
 	}
-	targetBus := aware.invalidationBusRef()
+	targetBus := aware.InvalidationBus()
 	if targetBus == nil {
 		return false
 	}
-	ta, tb := reflect.TypeOf(targetBus), reflect.TypeOf(sourceBus)
-	return ta == tb && ta.Comparable() && targetBus == sourceBus
+	if equalBusValues(targetBus, sourceBus) {
+		return true
+	}
+	if wrapped, isWrapped := sourceBus.(*enrolledInvalidationBus); isWrapped {
+		return equalBusValues(targetBus, wrapped.InvalidationBus)
+	}
+	return false
+}
+
+func equalBusValues(a, b InvalidationBus) bool {
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	return va.IsValid() && vb.IsValid() && va.Type() == vb.Type() && va.Comparable() && vb.Comparable() && a == b
 }
 
 func (m *DefaultCacheManager) Close() Error {

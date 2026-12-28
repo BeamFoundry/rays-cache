@@ -29,23 +29,24 @@ func TestValkeyDriver(t *testing.T) {
 
 type fakeValkeyClient struct {
 	vk.Client
-	getErr       error
-	setErr       error
-	delErr       error
-	incrErr      error
-	pubErr       error
-	subErr       error
-	subErrFn     func() error
-	onSubscribe  func()
-	poolSlots    chan struct{}
-	data         map[string][]byte
-	ttls         map[string]int64
-	gens         map[string]int64
-	rawGen       map[string]string
-	subs         map[string][]*fakeDedicatedValkeyClient
-	subMu        sync.Mutex
-	releasedPool atomic.Int32
-	closed       bool
+	getErr        error
+	setErr        error
+	delErr        error
+	incrErr       error
+	pubErr        error
+	subErr        error
+	subErrFn      func() error
+	onSubscribe   func()
+	poolSlots     chan struct{}
+	data          map[string][]byte
+	ttls          map[string]int64
+	gens          map[string]int64
+	rawGen        map[string]string
+	subs          map[string][]*fakeDedicatedValkeyClient
+	subMu         sync.Mutex
+	dedicateCalls atomic.Int32
+	releasedPool  atomic.Int32
+	closed        bool
 }
 
 func newFakeValkeyClient() *fakeValkeyClient {
@@ -59,6 +60,7 @@ func newFakeValkeyClient() *fakeValkeyClient {
 }
 
 func (f *fakeValkeyClient) Dedicate() (client vk.DedicatedClient, cancel func()) {
+	f.dedicateCalls.Add(1)
 	if f.poolSlots != nil {
 		f.poolSlots <- struct{}{}
 	}
@@ -72,6 +74,12 @@ func (f *fakeValkeyClient) Dedicate() (client vk.DedicatedClient, cancel func())
 			}
 		})
 	}
+}
+
+func (f *fakeValkeyClient) subCount(ch string) int {
+	f.subMu.Lock()
+	defer f.subMu.Unlock()
+	return len(f.subs[ch])
 }
 
 func (f *fakeValkeyClient) dropChannel(ch string, dropErr error) {
@@ -545,15 +553,94 @@ var _ = Describe("Valkey L2Store Driver", func() {
 		sub1, err := poolPS.Subscribe(ctx, "t1", func(_ context.Context, _ *messaging.Message) Error { return nil })
 		Expect(err).NotTo(HaveOccurred())
 
-		// Second topic blocks on Dedicate (pool cap 1) and times out cleanly via bounded subscribeTimeout
+		// Second and third topics block on Dedicate (pool cap 1) and time out cleanly via bounded subscribeTimeout,
+		// while at most ONE background Dedicate() call is outstanding on the adapter!
 		_, err = poolPS.Subscribe(context.Background(), "t2", func(_ context.Context, _ *messaging.Message) Error { return nil })
 		Expect(err).To(HaveOccurred())
 		Expect(err.Name()).To(Equal(messaging.MessagingSubscribeErrorName))
 
-		// Closing sub1 frees the slot; background cleanup drains and releases the late Dedicate() too!
+		_, err = poolPS.Subscribe(context.Background(), "t3", func(_ context.Context, _ *messaging.Message) Error { return nil })
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingSubscribeErrorName))
+		// Only 2 total Dedicate calls (1 for sub1 + 1 single-flight pending waiter), NOT 3!
+		Expect(poolFake.dedicateCalls.Load()).To(Equal(int32(2)))
+
+		// Closing sub1 frees the slot; runDedicate sees zero remaining waiters and releases the late slot cleanly!
 		Expect(sub1.Close()).NotTo(HaveOccurred())
 		Eventually(poolFake.releasedPool.Load, time.Second).Should(Equal(int32(2)))
+
+		// Two queued waiters under pool exhaustion: releasing the slot serves both sequentially (covers keepGoing=true)
+		subA, err := poolPS.Subscribe(ctx, "tA", func(_ context.Context, _ *messaging.Message) Error { return nil })
+		Expect(err).NotTo(HaveOccurred())
+		poolPS.subscribeTimeout = time.Second
+		var wgPool sync.WaitGroup
+		readySubs := make(chan messaging.Subscription, 2)
+		var errB, errC Error
+		wgPool.Add(2)
+		go func() {
+			defer wgPool.Done()
+			var s messaging.Subscription
+			s, errB = poolPS.Subscribe(ctx, "tB", func(_ context.Context, _ *messaging.Message) Error { return nil })
+			if s != nil {
+				readySubs <- s
+			}
+		}()
+		go func() {
+			defer wgPool.Done()
+			var s messaging.Subscription
+			s, errC = poolPS.Subscribe(ctx, "tC", func(_ context.Context, _ *messaging.Message) Error { return nil })
+			if s != nil {
+				readySubs <- s
+			}
+		}()
+		Eventually(func() int {
+			poolPS.mu.Lock()
+			defer poolPS.mu.Unlock()
+			return len(poolPS.dedicateWaiters)
+		}, time.Second).Should(Equal(2))
+		Expect(subA.Close()).NotTo(HaveOccurred())
+		var firstSub messaging.Subscription
+		Eventually(readySubs, time.Second).Should(Receive(&firstSub))
+		Expect(firstSub.Close()).NotTo(HaveOccurred())
+		var secondSub messaging.Subscription
+		Eventually(readySubs, time.Second).Should(Receive(&secondSub))
+		Expect(secondSub.Close()).NotTo(HaveOccurred())
+		wgPool.Wait()
+		Expect(errB).NotTo(HaveOccurred())
+		Expect(errC).NotTo(HaveOccurred())
+
+		// Exercise acquireDedicated on closed pubsub and late-handoff drain when waiter is already popped
 		Expect(poolStore.Close()).NotTo(HaveOccurred())
+		_, err = poolPS.acquireDedicated(ctx, "closed-topic")
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingClosedErrorName))
+
+		// Cover removeDedicateWaiter returning false + late-handoff release
+		lateFake := newFakeValkeyClient()
+		lateStore := NewStoreWithClient("late", lateFake)
+		latePS := lateStore.PubSub().(*valkeyPubSub)
+		alreadyCanceled, cancelAlready := context.WithCancel(ctx)
+		latePS.mu.Lock()
+		latePS.dedicateActive = true // prevent runDedicate so we can simulate a popped waiter cleanly
+		latePS.mu.Unlock()
+		go func() {
+			Eventually(func() int {
+				latePS.mu.Lock()
+				defer latePS.mu.Unlock()
+				return len(latePS.dedicateWaiters)
+			}, time.Second).Should(Equal(1))
+			latePS.mu.Lock()
+			w := latePS.dedicateWaiters[0]
+			latePS.dedicateWaiters = nil
+			latePS.dedicateActive = false
+			latePS.mu.Unlock()
+			cancelAlready()
+			w <- dedicatedBinding{release: func() { lateFake.releasedPool.Add(1) }}
+		}()
+		_, err = latePS.acquireDedicated(alreadyCanceled, "late-drain")
+		Expect(err).To(HaveOccurred())
+		Eventually(lateFake.releasedPool.Load, time.Second).Should(Equal(int32(1)))
+		Expect(lateStore.Close()).NotTo(HaveOccurred())
 
 		// 2. Dropped dedicated connection triggers automatic resubscribe with backoff
 		reconnFake := newFakeValkeyClient()
@@ -582,10 +669,9 @@ var _ = Describe("Valkey L2Store Driver", func() {
 		}
 		reconnFake.dropChannel("reconn:ch", errors.New("pipe reset"))
 		Eventually(reconnAttempts.Load, time.Second).Should(BeNumerically(">=", int32(2)))
+		Eventually(func() int { return reconnFake.subCount("reconn:ch") }, time.Second).Should(BeNumerically(">=", 1))
 
-		Eventually(func() error {
-			return reconnPS.Publish(ctx, "reconn:ch", messaging.NewMessage("", []byte("after")))
-		}, time.Second, 10*time.Millisecond).Should(Succeed())
+		Expect(reconnPS.Publish(ctx, "reconn:ch", messaging.NewMessage("", []byte("after")))).NotTo(HaveOccurred())
 		Eventually(got, time.Second).Should(Receive(Equal("after")))
 
 		// Drop pipe again while reconnect keeps failing, then Close() aborts backoff cleanly
