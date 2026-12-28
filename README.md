@@ -110,7 +110,7 @@ type UserService struct {
     Service
     cache.CacheRefs
 
-    users cache.CacheRef[string, *User] `@:"Cache{Name=users,TTL=10m}"`
+    users cache.CacheRef[string, *User] `@:"Cache{Name=users,TTL=${app.cache.users.ttl:10m}}"`
 }
 
 var _, _ = any(&UserService{}).(Stereotype)
@@ -167,16 +167,16 @@ Custom policies can be registered globally via `eviction.RegisterCustomPolicy(na
 
 ## Repository Caching (`pkg/repo`)
 
-Repositories in `rays-orm` and `rays-data-mongo` opt in by embedding `Cacheable` and optionally annotating derived query fields with `@:"Cache{...}"`, `@:"CacheSkip"`, or `@:"CacheEvict{...}"`:
+Repositories in `rays-orm` and `rays-data-mongo` opt in by embedding `Cacheable` and optionally annotating derived query fields with `@:"Cache{...}"`, `@:"CacheSkip"`, or (repeatable) `@:"CacheEvict{...}"` — all powered by Rays declarative annotation binding (`${path:default}` placeholders, direct YAML config objects, and validation):
 
 ```go
 type UserRepository struct {
-    Cacheable `Name:"users" TTL:"5m" L2:"redis:primary" TxAware:"true"`
+    Cacheable `Name:"users" TTL:"${app.cache.users.ttl:5m}" L2:"redis:primary" TxAware:"true"`
 
     findByEmail  func(string) Optional[*User] `@:"Cache{TTL=2m,CacheNil=true}"`
     findByStatus func(string) []*User         `@:"Cache{TTL=30s,L1Only=true}"`
     liveCount    func() int64                 `@:"CacheSkip"`
-    evictEmail   func(string) Error           `@:"CacheEvict{Key=findByEmail}"`
+    evictUser    func(string) Error           `@:"CacheEvict{Key=findByEmail},CacheEvict{Key=findByStatus}"`
 }
 ```
 

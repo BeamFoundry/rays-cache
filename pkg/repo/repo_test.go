@@ -224,11 +224,215 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 				reflect.TypeFor[struct {
 					Cacheable `SaveMode:"INVALID"`
 				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"Cache{TTL=-1s}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"Cache{TTI=-1s}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"Cache{,Name=users}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"CacheSkip{All=true}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"CacheSkip,Cache"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"CacheSkip,CacheEvict"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"Cache,CacheEvict"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"Cache{Skip,Evict}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"Cache{Skip,EvictAll}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"CACHESKIP"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"cacheskip"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"CACHE{TTL=1m}"`
+				}](),
+				reflect.TypeFor[struct {
+					Cacheable
+					f func() `@:"cacheEvict{All=true}"`
+				}](),
 			}
 			for _, rt := range badRepos {
 				_, err = repo.ParseRepoMetadata(rt, "")
 				Expect(err).To(HaveOccurred(), "expected error for %s", rt.String())
+				Expect(err.Name()).To(Equal(CacheTagErrorName))
 			}
+
+			// Repositories embedding a concrete base struct (by value or pointer) inherit Cacheable metadata;
+			// diamond non-Cacheable embeddings and bad tags in embedded bases are handled cleanly.
+			type commonBase struct{ X int }
+			type branchA struct{ commonBase }
+			type branchB struct{ commonBase }
+			type diamondPlainRepo struct {
+				Service
+				branchA
+				branchB
+				Helper commonBase
+			}
+			diamondMeta, err := repo.ParseRepoMetadata(reflect.TypeFor[diamondPlainRepo](), "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(diamondMeta.Enabled).To(BeFalse())
+
+			type concreteCacheableBase struct {
+				Cacheable `Name:"base-users" TTL:"4m" L1Only:"true"`
+			}
+			type derivedFromBaseRepo struct {
+				concreteCacheableBase
+				FindByEmail func(string) *userEntity `@:"Cache{TTL=1m}"`
+			}
+			baseMeta, err := repo.ParseRepoMetadata(reflect.TypeFor[derivedFromBaseRepo](), "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(baseMeta.Enabled).To(BeTrue())
+			Expect(baseMeta.Name).To(Equal("base-users"))
+			Expect(baseMeta.TTL).To(Equal(4 * time.Minute))
+			Expect(baseMeta.L1Only).To(BeTrue())
+			Expect(baseMeta.Fields["FindByEmail"].TTL).To(Equal(time.Minute))
+
+			type derivedFromPtrBaseRepo struct {
+				*concreteCacheableBase
+			}
+			ptrBaseMeta, err := repo.ParseRepoMetadata(reflect.TypeFor[derivedFromPtrBaseRepo](), "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ptrBaseMeta.Enabled).To(BeTrue())
+			Expect(ptrBaseMeta.Name).To(Equal("base-users"))
+
+			type badConcreteBase struct {
+				Cacheable `TTL:"not-a-duration"`
+			}
+			type derivedFromBadBaseRepo struct {
+				badConcreteBase
+			}
+			_, err = repo.ParseRepoMetadata(reflect.TypeFor[derivedFromBadBaseRepo](), "")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal(CacheTagErrorName))
+
+			// Outer tags on concrete Cacheable embedding fields override inherited base settings
+			// and keep distinct repositories sharing a base struct isolated.
+			type sharedCacheableBase struct {
+				Cacheable `TTL:"5m"`
+			}
+			type outerRepoA struct {
+				sharedCacheableBase `Name:"users-a" L1Only:"true"`
+			}
+			type outerRepoB struct {
+				sharedCacheableBase `Name:"users-b" TTL:"2m"`
+			}
+			metaA, err := repo.ParseRepoMetadata(reflect.TypeFor[outerRepoA](), "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(metaA.Enabled).To(BeTrue())
+			Expect(metaA.Name).To(Equal("users-a"))
+			Expect(metaA.QueryRegion).To(Equal("users-a.queries"))
+			Expect(metaA.TTL).To(Equal(5 * time.Minute))
+			Expect(metaA.L1Only).To(BeTrue())
+
+			metaB, err := repo.ParseRepoMetadata(reflect.TypeFor[outerRepoB](), "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(metaB.Enabled).To(BeTrue())
+			Expect(metaB.Name).To(Equal("users-b"))
+			Expect(metaB.QueryRegion).To(Equal("users-b.queries"))
+			Expect(metaB.TTL).To(Equal(2 * time.Minute))
+			Expect(metaB.L1Only).To(BeFalse())
+
+			type badOuterOverrideRepo struct {
+				sharedCacheableBase `TTL:"nope"`
+			}
+			_, err = repo.ParseRepoMetadata(reflect.TypeFor[badOuterOverrideRepo](), "")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal(CacheTagErrorName))
+
+			// Cacheable @ shorthand syntax, repeated CacheEvict directives, ${...} placeholders, and YAML config objects
+			type atShorthandRepo struct {
+				Cacheable  `@:"Name=orders,TTL=2m,TTI=10s,TxAware,CacheNil,L1Only,CloneMode=DEEP_COPY,SaveMode=INVALIDATE"`
+				MultiEvict func(string) Error `@:"CacheEvict{Key=FindByEmail},CacheEvict{Key=FindByRole,Region=orders.roles,BypassTx}"`
+			}
+			shMeta, err := repo.ParseRepoMetadata(reflect.TypeFor[atShorthandRepo](), "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(shMeta.Name).To(Equal("orders"))
+			Expect(shMeta.TTL).To(Equal(2 * time.Minute))
+			Expect(shMeta.TTI).To(Equal(10 * time.Second))
+			Expect(shMeta.TxAware).To(BeTrue())
+			Expect(shMeta.CacheNil).To(BeTrue())
+			Expect(shMeta.L1Only).To(BeTrue())
+			Expect(shMeta.CloneMode).To(Equal(CloneModes.DEEP_COPY))
+			Expect(shMeta.SaveMode).To(Equal(SaveModes.INVALIDATE))
+			Expect(shMeta.Fields["MultiEvict"].Mode).To(Equal(repo.FieldCacheEvict))
+			Expect(shMeta.Fields["MultiEvict"].Evicts).To(HaveLen(2))
+			Expect(shMeta.Fields["MultiEvict"].Evicts[0].Key).To(Equal("FindByEmail"))
+			Expect(shMeta.Fields["MultiEvict"].Evicts[1].Key).To(Equal("FindByRole"))
+			Expect(shMeta.Fields["MultiEvict"].Evicts[1].Region).To(Equal("orders.roles"))
+			Expect(shMeta.Fields["MultiEvict"].Evicts[1].BypassTx).To(BeTrue())
+
+			raystesting.GetContainer().Reset()
+			Expect(raystesting.GetContainer().LoadConfigAt(map[string]any{
+				"repo": map[string]any{
+					"name": "cfg-users",
+					"ttl":  "90s",
+					"obj": map[string]any{
+						"name":      "obj-users",
+						"ttl":       "3m",
+						"l1Only":    true,
+						"cacheNil":  true,
+						"cloneMode": "DEEP_COPY",
+						"saveMode":  "UPDATE",
+					},
+					"method": map[string]any{
+						"ttl":      "45s",
+						"cacheNil": true,
+					},
+				},
+			}, "app")).NotTo(HaveOccurred())
+			Expect(raystesting.GetContainer().Initialize()).NotTo(HaveOccurred())
+			defer raystesting.GetContainer().Reset()
+
+			type placeholderRepo struct {
+				Cacheable `Name:"${app.repo.name:fallback}" TTL:"${app.repo.ttl:1m}"`
+				Find      func(string) *userEntity `@:"Cache${app.repo.method}{Key=ByName}"`
+			}
+			phMeta, err := repo.ParseRepoMetadata(reflect.TypeFor[placeholderRepo](), "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(phMeta.Name).To(Equal("cfg-users"))
+			Expect(phMeta.TTL).To(Equal(90 * time.Second))
+			Expect(phMeta.Fields["Find"].TTL).To(Equal(45 * time.Second))
+			Expect(phMeta.Fields["Find"].CacheNil).To(BeTrue())
+			Expect(phMeta.Fields["Find"].Key).To(Equal("ByName"))
+
+			type configObjRepo struct {
+				Cacheable `@:"${app.repo.obj}" TTI:"20s"`
+			}
+			objMeta, err := repo.ParseRepoMetadata(reflect.TypeFor[configObjRepo](), "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(objMeta.Name).To(Equal("obj-users"))
+			Expect(objMeta.TTL).To(Equal(3 * time.Minute))
+			Expect(objMeta.TTI).To(Equal(20 * time.Second))
+			Expect(objMeta.L1Only).To(BeTrue())
+			Expect(objMeta.CacheNil).To(BeTrue())
+			Expect(objMeta.CloneMode).To(Equal(CloneModes.DEEP_COPY))
+			Expect(objMeta.SaveMode).To(Equal(SaveModes.UPDATE))
 		})
 	})
 
@@ -397,6 +601,39 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			_ = wrappedOpt([]reflect.Value{reflect.ValueOf("Bob")})
 			Expect(optCalls).To(Equal(2))
 
+			// Repeated @:"CacheEvict{...},CacheEvict{...}" evicts every target on a single call
+			fMultiEvict := reflect.StructField{
+				Name: "EvictNameAndOpt",
+				Type: reflect.TypeFor[func(string) Error](),
+				Tag:  reflect.StructTag(`@:"CacheEvict{Key=FindByName},CacheEvict{Name=users.opt,Key=FindOptional}"`),
+			}
+			wrappedMultiEvict, err := rc.WrapQueryFunc(&fMultiEvict, func(_ []reflect.Value) []reflect.Value {
+				return []reflect.Value{reflect.Zero(reflect.TypeFor[Error]())}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			// Warm both FindByName("Bob") and FindOptional("Bob")
+			_ = wrappedFindName([]reflect.Value{reflect.ValueOf("Bob")})
+			prevFindCalls := findNameCalls
+			_ = wrappedMultiEvict([]reflect.Value{reflect.ValueOf("Bob")})
+			_ = wrappedFindName([]reflect.Value{reflect.ValueOf("Bob")})
+			Expect(findNameCalls).To(Equal(prevFindCalls + 1))
+			_ = wrappedOpt([]reflect.Value{reflect.ValueOf("Bob")})
+			Expect(optCalls).To(Equal(3))
+
+			// Inline @:"Cache{Evict=true,Name=users.opt,Key=FindOptional}" uses single-target eviction fallback
+			fInlineEvict := reflect.StructField{
+				Name: "InlineEvictOpt",
+				Type: reflect.TypeFor[func(string) Error](),
+				Tag:  reflect.StructTag(`@:"Cache{Evict,Name=users.opt,Key=FindOptional}"`),
+			}
+			wrappedInlineEvict, err := rc.WrapQueryFunc(&fInlineEvict, func(_ []reflect.Value) []reflect.Value {
+				return []reflect.Value{reflect.Zero(reflect.TypeFor[Error]())}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_ = wrappedInlineEvict([]reflect.Value{reflect.ValueOf("Bob")})
+			_ = wrappedOpt([]reflect.Value{reflect.ValueOf("Bob")})
+			Expect(optCalls).To(Equal(4))
+
 			// CacheEvict{all=true}
 			fEvictAll, _ := repoType.FieldByName("EvictAllUsers")
 			wrappedEvictAll, err := rc.WrapQueryFunc(&fEvictAll, func(_ []reflect.Value) []reflect.Value {
@@ -558,12 +795,12 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			ctx := context.Background()
 			clk := cachetesting.NewFakeClock(time.Time{})
 
-			// Metadata: defaultName fallback, L2 tag, empty CacheEvict, empty tokens, key option
+			// Metadata: defaultName fallback, L2 tag, empty CacheEvict, comma-separated annotations, key option
 			type l2Repo struct {
 				Cacheable `L2:"redis:primary" CacheNil:"true"`
 				FEvict    func(string) Error       `@:"CacheEvict"`
-				FEvictTok func(string) Error       `@:"CacheEvict{,All=true}"`
-				FCacheTok func(string) *userEntity `@:"Inject Cache{,Key=customK,TTL=1m}"`
+				FEvictTok func(string) Error       `@:"CacheEvict{All=true}"`
+				FCacheTok func(string) *userEntity `@:"Inject,Cache{Key=customK,TTL=1m}"`
 			}
 			mL2, err := repo.ParseRepoMetadata(reflect.TypeFor[l2Repo](), "fallbackName")
 			Expect(err).NotTo(HaveOccurred())
@@ -1325,6 +1562,86 @@ var _ = Describe("Repository Caching (pkg/repo)", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(l1QC.Close()).NotTo(HaveOccurred())
 			_ = wEvictLoc([]reflect.Value{reflect.ValueOf("loc-closed-l1")})
+
+			// Inline @:"Cache{Evict,L1Only,...}" preserves L1Only when creating a named region before the query wrapper,
+			// and unnamed inline @:"Cache{Evict,L1Only,Key=...}" deletes only from the .l1 region without touching L2.
+			type inlineL1EvictRepo struct {
+				Cacheable       `Name:"l2inline" QueryRegion:"l2inline.q" L2:"fake:primary"`
+				EvictNamedLocal func(string) Error       `@:"Cache{Evict,L1Only,Name=l2inline.local,Key=QueryNamedLocal}"`
+				QueryNamedLocal func(string) *userEntity `@:"Cache{Name=l2inline.local,L1Only}"`
+				QueryShared     func(string) *userEntity `@:"Cache{Key=SharedK}"`
+				QueryImplicitL1 func(string) *userEntity `@:"Cache{L1Only,Key=SharedK}"`
+				EvictImplicitL1 func(string) Error       `@:"Cache{Evict,L1Only,Key=SharedK}"`
+			}
+			l2Inline := cachetesting.NewFakeL2Store("fake:primary", clk)
+			mgrInline := cache.NewCacheManager(
+				&cache.ManagerConfig{},
+				map[string]L2StoreEngine{"fake": &fakeL2EngineForRepo{store: l2Inline}},
+				nil,
+				OptionalEmpty[InvalidationBus](),
+				clk,
+				nil,
+			)
+			defer func() { Expect(mgrInline.Close()).NotTo(HaveOccurred()) }()
+
+			rcInline, err := repo.NewRepositoryCache[userEntity, uint](reflect.TypeFor[*inlineL1EvictRepo](), mgrInline, txMgr, extractor)
+			Expect(err).NotTo(HaveOccurred())
+
+			rtInline := reflect.TypeFor[inlineL1EvictRepo]()
+			// Wrap EvictNamedLocal FIRST, then QueryNamedLocal — must succeed because both use L1Only!
+			fEvNamed, _ := rtInline.FieldByName("EvictNamedLocal")
+			wEvNamed, err := rcInline.WrapQueryFunc(&fEvNamed, func([]reflect.Value) []reflect.Value {
+				return []reflect.Value{reflect.Zero(reflect.TypeFor[Error]())}
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			fQNamed, _ := rtInline.FieldByName("QueryNamedLocal")
+			qNamedCalls := 0
+			wQNamed, err := rcInline.WrapQueryFunc(&fQNamed, func(args []reflect.Value) []reflect.Value {
+				qNamedCalls++
+				return []reflect.Value{reflect.ValueOf(&userEntity{ID: 1, Name: args[0].String()})}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			_ = wQNamed([]reflect.Value{reflect.ValueOf("k1")})
+			_ = wQNamed([]reflect.Value{reflect.ValueOf("k1")})
+			Expect(qNamedCalls).To(Equal(1))
+			_ = wEvNamed([]reflect.Value{reflect.ValueOf("k1")})
+			_ = wQNamed([]reflect.Value{reflect.ValueOf("k1")})
+			Expect(qNamedCalls).To(Equal(2))
+
+			// Unnamed @:"Cache{Evict,L1Only,Key=SharedK}" evicts only .l1 and leaves L2-backed QueryShared intact
+			fQShared, _ := rtInline.FieldByName("QueryShared")
+			qSharedCalls := 0
+			wQShared, err := rcInline.WrapQueryFunc(&fQShared, func(args []reflect.Value) []reflect.Value {
+				qSharedCalls++
+				return []reflect.Value{reflect.ValueOf(&userEntity{ID: 2, Name: args[0].String()})}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			fQImpL1, _ := rtInline.FieldByName("QueryImplicitL1")
+			qImpL1Calls := 0
+			wQImpL1, err := rcInline.WrapQueryFunc(&fQImpL1, func(args []reflect.Value) []reflect.Value {
+				qImpL1Calls++
+				return []reflect.Value{reflect.ValueOf(&userEntity{ID: 3, Name: args[0].String()})}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			fEvImpL1, _ := rtInline.FieldByName("EvictImplicitL1")
+			wEvImpL1, err := rcInline.WrapQueryFunc(&fEvImpL1, func([]reflect.Value) []reflect.Value {
+				return []reflect.Value{reflect.Zero(reflect.TypeFor[Error]())}
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			_ = wQShared([]reflect.Value{reflect.ValueOf("s1")})
+			_ = wQImpL1([]reflect.Value{reflect.ValueOf("s1")})
+			Expect(qSharedCalls).To(Equal(1))
+			Expect(qImpL1Calls).To(Equal(1))
+			_, _, delBefore := l2Inline.CallCounts()
+			_ = wEvImpL1([]reflect.Value{reflect.ValueOf("s1")})
+			_, _, delAfter := l2Inline.CallCounts()
+			Expect(delAfter).To(Equal(delBefore))
+			_ = wQImpL1([]reflect.Value{reflect.ValueOf("s1")})
+			Expect(qImpL1Calls).To(Equal(2))
+			_ = wQShared([]reflect.Value{reflect.ValueOf("s1")})
+			Expect(qSharedCalls).To(Equal(1))
 		})
 	})
 })

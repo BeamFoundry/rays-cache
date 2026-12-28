@@ -73,7 +73,7 @@ func (r *racingManager) Register(c UntypedCache) Error {
 
 type badServiceWithUnexportedRef struct {
 	CacheRefs
-	secret     CacheRef[string, string] `@:"Inject,Cache{,Name=users}"`
+	secret     CacheRef[string, string] `@:"Inject,Cache{Name=users}"`
 	OnlyInject string                   `@:"Inject"`
 }
 
