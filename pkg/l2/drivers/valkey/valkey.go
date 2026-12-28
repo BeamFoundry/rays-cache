@@ -12,6 +12,7 @@ import (
 	. "github.com/BeamFoundry/rays-cache/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
+	"github.com/BeamFoundry/rays/pkg/messaging"
 )
 
 const (
@@ -82,11 +83,14 @@ func (p *ValkeyConfigurationProperties) optionsFor(instance string) vk.ClientOpt
 	return def.toClientOption()
 }
 
-// Store implements [L2Store] backed by valkey-go.
+// Store implements [L2Store] and [NativePubSubProvider] backed by valkey-go.
 type Store struct {
 	client vk.Client
+	pubsub *valkeyPubSub
 	name   string
 }
+
+var _ NativePubSubProvider = (*Store)(nil)
 
 var newValkeyClient = vk.NewClient
 
@@ -99,13 +103,15 @@ func NewStore(instance string, opts *vk.ClientOption) (*Store, Error) {
 	if opts != nil {
 		clientOpt = *opts
 	}
+	name := driverName + ":" + instance
 	client, err := newValkeyClient(clientOpt)
 	if err != nil {
-		return nil, NewCacheWrappedError(CacheL2ErrorName, err, "store", driverName+":"+instance)
+		return nil, NewCacheWrappedError(CacheL2ErrorName, err, "store", name)
 	}
 	return &Store{
-		name:   driverName + ":" + instance,
+		name:   name,
 		client: client,
+		pubsub: newValkeyPubSub(name, client),
 	}, nil
 }
 
@@ -114,13 +120,20 @@ func NewStoreWithClient(instance string, client vk.Client) *Store {
 	if instance == "" {
 		instance = defaultInstance
 	}
+	name := driverName + ":" + instance
 	return &Store{
-		name:   driverName + ":" + instance,
+		name:   name,
 		client: client,
+		pubsub: newValkeyPubSub(name, client),
 	}
 }
 
 func (s *Store) Name() string { return s.name }
+
+// PubSub returns the native Valkey PUBLISH / SUBSCRIBE [messaging.PubSub] backed by this store's client.
+func (s *Store) PubSub() messaging.PubSub {
+	return s.pubsub
+}
 
 // Get fetches key and its remaining PTTL in a single pipelined DoMulti round-trip.
 func (s *Store) Get(ctx context.Context, key string) (Optional[L2Entry], Error) {
@@ -273,6 +286,10 @@ func (s *Store) BumpGeneration(ctx context.Context, key string) (uint64, Error) 
 }
 
 func (s *Store) Close() Error {
+	if s.pubsub != nil {
+		//nolint:errcheck // valkeyPubSub.Close always returns nil
+		_ = s.pubsub.Close()
+	}
 	s.client.Close()
 	return nil
 }

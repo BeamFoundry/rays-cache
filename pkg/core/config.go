@@ -9,16 +9,17 @@ import (
 )
 
 const (
-	defaultMaxEntries      = 10000
-	defaultShards          = 1
-	defaultTTL             = 5 * time.Minute
-	defaultJanitorInterval = 1 * time.Minute
-	defaultNegativeTTL     = 30 * time.Second
-	defaultL2TTL           = 15 * time.Minute
-	defaultGenRefreshTTL   = 2 * time.Second
-	defaultWBBufferSize    = 1024
-	defaultWBBatchSize     = 64
-	defaultWBFlushInterval = 100 * time.Millisecond
+	defaultMaxEntries         = 10000
+	defaultShards             = 1
+	defaultTTL                = 5 * time.Minute
+	defaultJanitorInterval    = 1 * time.Minute
+	defaultNegativeTTL        = 30 * time.Second
+	defaultL2TTL              = 15 * time.Minute
+	defaultGenRefreshTTL      = 2 * time.Second
+	defaultWBBufferSize       = 1024
+	defaultWBBatchSize        = 64
+	defaultWBFlushInterval    = 100 * time.Millisecond
+	defaultInvalidationBroker = "default"
 )
 
 // NegativeCacheConfig configures caching of negative lookup misses ([OptionalEmpty]).
@@ -41,8 +42,12 @@ type WriteBehindConfig struct {
 	BatchSize     int
 }
 
-// InvalidationConfig controls which local invalidation reasons are published to [InvalidationBus].
+// InvalidationConfig controls cross-instance invalidation transport and which local
+// invalidation reasons are published to [InvalidationBus].
 type InvalidationConfig struct {
+	Broker               string
+	Topic                string
+	Mode                 InvalidationMode
 	PropagateWrites      bool
 	PropagateDeletes     bool
 	PropagateClears      bool
@@ -54,6 +59,7 @@ type InvalidationConfig struct {
 type CacheConfig struct {
 	CustomPolicy    string
 	L2              L2CacheConfig
+	Invalidation    InvalidationConfig
 	WriteBehind     WriteBehindConfig
 	NegativeCache   NegativeCacheConfig
 	TTL             time.Duration
@@ -69,7 +75,6 @@ type CacheConfig struct {
 	CloneMode       CloneMode
 	Codec           CodecType
 	Compression     CompressionType
-	Invalidation    InvalidationConfig
 }
 
 // EntryOptions holds per-operation overrides for Set / SetMany / GetOrLoad.
@@ -138,6 +143,9 @@ func DefaultCacheConfig() CacheConfig {
 			FlushInterval: defaultWBFlushInterval,
 		},
 		Invalidation: InvalidationConfig{
+			Mode:                 InvalidationModes.AUTO,
+			Broker:               defaultInvalidationBroker,
+			Topic:                "",
 			PropagateWrites:      true,
 			PropagateDeletes:     true,
 			PropagateClears:      true,
@@ -195,6 +203,9 @@ func (c *CacheConfig) Validate() Error {
 
 // ShouldPropagate reports whether the given [InvalidationReason] should be broadcast over [InvalidationBus].
 func (c InvalidationConfig) ShouldPropagate(reason InvalidationReason) bool {
+	if c.Mode == InvalidationModes.NONE {
+		return false
+	}
 	switch reason {
 	case InvalidationReasons.DELETE:
 		return c.PropagateDeletes

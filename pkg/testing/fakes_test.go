@@ -129,6 +129,9 @@ var _ = Describe("Testing Fakes", func() {
 		Expect(bus.Events()).To(HaveLen(1))
 		bus.Reset()
 		Expect(bus.Events()).To(BeEmpty())
+		bus.SetCloseError(NewCacheError(CacheErrorName, "close fail"))
+		Expect(bus.Close()).To(HaveOccurred())
+		Expect(bus.Closed()).To(BeTrue())
 
 		// Handler returning error propagates
 		boom := NewCacheError(CacheErrorName, "fail")

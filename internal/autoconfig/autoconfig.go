@@ -8,6 +8,7 @@ import (
 	. "github.com/BeamFoundry/rays-cache/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
+	"github.com/BeamFoundry/rays/pkg/messaging"
 )
 
 //go:embed config/*.yaml
@@ -23,12 +24,13 @@ type CacheAutoConfiguration struct {
 	Configuration
 	ConditionalOnProperty `Name:"rays.cache.enabled" MatchIfMissing:"true"`
 
-	props     *CacheConfigurationProperties `@:"Inject"`
-	l2Engines map[string]L2StoreEngine      `@:"Inject"`
-	logger    Logging                       `@:"Inject"`
-	bus       Optional[InvalidationBus]     `@:"Inject"`
-	clock     Optional[Clock]               `@:"Inject"`
-	listeners []CacheEventListener          `@:"Inject"`
+	props             *CacheConfigurationProperties         `@:"Inject"`
+	l2Engines         map[string]L2StoreEngine              `@:"Inject"`
+	logger            Logging                               `@:"Inject"`
+	bus               Optional[InvalidationBus]             `@:"Inject"`
+	messagingProvider Optional[messaging.MessagingProvider] `@:"Inject"`
+	clock             Optional[Clock]                       `@:"Inject"`
+	listeners         []CacheEventListener                  `@:"Inject"`
 }
 
 var _, _ = any(&CacheAutoConfiguration{}).(Stereotype)
@@ -48,6 +50,10 @@ func (a *CacheAutoConfiguration) CacheManager(
 	if err != nil {
 		return nil, err
 	}
+	var mgrOpts []cache.ManagerOption
+	if mp, ok := a.messagingProvider.Get(); ok {
+		mgrOpts = append(mgrOpts, cache.WithMessagingProvider(mp))
+	}
 	mgr := cache.NewCacheManager(
 		mgrCfg,
 		a.l2Engines,
@@ -55,6 +61,7 @@ func (a *CacheAutoConfiguration) CacheManager(
 		a.bus,
 		clk,
 		a.logger,
+		mgrOpts...,
 	)
 	if err := mgr.SubscribeInvalidation(); err != nil {
 		return nil, err

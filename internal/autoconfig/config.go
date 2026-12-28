@@ -28,6 +28,9 @@ type writeBehindYAML struct {
 }
 
 type invalidationYAML struct {
+	mode                 *string
+	broker               *string
+	topic                *string
 	propagateWrites      *bool
 	propagateDeletes     *bool
 	propagateClears      *bool
@@ -117,6 +120,13 @@ func (y *cacheConfigYAML) applyEnums(cfg *CacheConfig) Error {
 		}
 		cfg.FailMode = v
 	}
+	if y.invalidation != nil && y.invalidation.mode != nil {
+		var v InvalidationMode
+		if err := v.From(strings.ToUpper(strings.TrimSpace(*y.invalidation.mode))); err != nil {
+			return NewCacheWrappedError(CacheConfigErrorName, err, "field", "invalidation.mode", "value", *y.invalidation.mode)
+		}
+		cfg.Invalidation.Mode = v
+	}
 	return nil
 }
 
@@ -179,6 +189,12 @@ func (y *cacheConfigYAML) applySubConfigs(cfg *CacheConfig) {
 		}
 	}
 	if y.invalidation != nil {
+		if y.invalidation.broker != nil {
+			cfg.Invalidation.Broker = *y.invalidation.broker
+		}
+		if y.invalidation.topic != nil {
+			cfg.Invalidation.Topic = *y.invalidation.topic
+		}
 		if y.invalidation.propagateWrites != nil {
 			cfg.Invalidation.PropagateWrites = *y.invalidation.propagateWrites
 		}

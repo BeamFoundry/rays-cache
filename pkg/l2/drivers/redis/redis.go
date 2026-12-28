@@ -13,6 +13,7 @@ import (
 	. "github.com/BeamFoundry/rays-cache/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
+	"github.com/BeamFoundry/rays/pkg/messaging"
 )
 
 const (
@@ -99,14 +100,19 @@ type redisClient interface {
 	Set(ctx context.Context, key string, value any, expiration time.Duration) *goredis.StatusCmd
 	Del(ctx context.Context, keys ...string) *goredis.IntCmd
 	Incr(ctx context.Context, key string) *goredis.IntCmd
+	Publish(ctx context.Context, channel string, message any) *goredis.IntCmd
+	Subscribe(ctx context.Context, channels ...string) *goredis.PubSub
 	Close() error
 }
 
-// Store implements [L2Store] backed by go-redis/v9 (single node, sentinel, or cluster).
+// Store implements [L2Store] and [NativePubSubProvider] backed by go-redis/v9 (single node, sentinel, or cluster).
 type Store struct {
 	client redisClient
+	pubsub *redisPubSub
 	name   string
 }
+
+var _ NativePubSubProvider = (*Store)(nil)
 
 // NewStore creates a Redis [L2Store] from [goredis.UniversalOptions].
 func NewStore(instance string, opts *goredis.UniversalOptions) *Store {
@@ -117,9 +123,12 @@ func NewStore(instance string, opts *goredis.UniversalOptions) *Store {
 		var def redisInstanceConfig
 		opts = def.toUniversalOptions()
 	}
+	name := driverName + ":" + instance
+	client := goredis.NewUniversalClient(opts)
 	return &Store{
-		name:   driverName + ":" + instance,
-		client: goredis.NewUniversalClient(opts),
+		name:   name,
+		client: client,
+		pubsub: newRedisPubSub(name, client),
 	}
 }
 
@@ -128,13 +137,20 @@ func NewStoreWithClient(instance string, client goredis.UniversalClient) *Store 
 	if instance == "" {
 		instance = defaultInstance
 	}
+	name := driverName + ":" + instance
 	return &Store{
-		name:   driverName + ":" + instance,
+		name:   name,
 		client: client,
+		pubsub: newRedisPubSub(name, client),
 	}
 }
 
 func (s *Store) Name() string { return s.name }
+
+// PubSub returns the native Redis PUBLISH / SUBSCRIBE [messaging.PubSub] backed by this store's client.
+func (s *Store) PubSub() messaging.PubSub {
+	return s.pubsub
+}
 
 // Get fetches key and its remaining PTTL in a single pipelined round-trip.
 func (s *Store) Get(ctx context.Context, key string) (Optional[L2Entry], Error) {
@@ -267,6 +283,10 @@ func (s *Store) BumpGeneration(ctx context.Context, key string) (uint64, Error) 
 }
 
 func (s *Store) Close() Error {
+	if s.pubsub != nil {
+		//nolint:errcheck // Best-effort unsubscribe before closing underlying Redis client
+		_ = s.pubsub.Close()
+	}
 	if err := s.client.Close(); err != nil {
 		return NewCacheWrappedError(CacheL2ErrorName, err, "store", s.name)
 	}

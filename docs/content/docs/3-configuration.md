@@ -42,6 +42,9 @@ rays:
         batchSize: 64          # Max entries flushed per L2 SetMany batch (>= 1)
         flushInterval: 100ms   # Periodic flush interval (> 0)
       invalidation:
+        mode: AUTO             # AUTO | NATIVE | MESSAGING | NONE
+        broker: "default"      # Rays MessagingProvider broker name (used in MESSAGING / AUTO fallback)
+        topic: ""              # Topic/channel override (default: "<keyPrefix>:invalidation")
         propagateWrites: true
         propagateDeletes: true
         propagateClears: true
@@ -63,7 +66,7 @@ rays:
 Each entry under `rays.cache.caches.<name>` inherits all unspecified properties from `rays.cache.defaults`.
 Absent fields inherit the default, while explicitly supplied zero/false/empty values (`maxEntries: 0`, `ttl: 0s`, `negativeCache.enabled: false`, `l2.provider: ""`) explicitly override the default.
 
-Invalid enum values (for `policy`, `cloneMode`, `codec`, `compression`, `writeMode`, `failMode`) or invalid constraints (such as `shards: 0` or `ttlJitter: 1.5`) fail fast during container startup with a `CacheConfigurationError`.
+Invalid enum values (for `policy`, `cloneMode`, `codec`, `compression`, `writeMode`, `failMode`, `invalidation.mode`) or invalid constraints (such as `shards: 0` or `ttlJitter: 1.5`) fail fast during container startup with a `CacheConfigurationError`.
 
 ## Key Behavioral Options
 

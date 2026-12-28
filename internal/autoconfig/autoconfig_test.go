@@ -15,6 +15,7 @@ import (
 	cachetesting "github.com/BeamFoundry/rays-cache/pkg/testing"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
+	"github.com/BeamFoundry/rays/pkg/messaging"
 	. "github.com/BeamFoundry/rays/pkg/testing"
 )
 
@@ -45,7 +46,29 @@ func (b *failingBusBean) Subscribe(h func(context.Context, *InvalidationEvent) E
 	return b.bus.Subscribe(h)
 }
 
+func (b *failingBusBean) Close() Error {
+	return b.bus.Close()
+}
+
 var _ InvalidationBus = &failingBusBean{}
+
+type fakeMessagingProviderBean struct {
+	Component
+	Manager
+	ps messaging.PubSub
+}
+
+func (p *fakeMessagingProviderBean) Provide(_ string) (messaging.PubSub, Error) { return p.ps, nil }
+func (p *fakeMessagingProviderBean) Publisher(_ string) (messaging.Publisher, Error) {
+	return p.ps, nil
+}
+
+func (p *fakeMessagingProviderBean) Subscriber(_ string) (messaging.Subscriber, Error) {
+	return p.ps, nil
+}
+func (p *fakeMessagingProviderBean) Close() Error { return p.ps.Close() }
+
+var _ messaging.MessagingProvider = &fakeMessagingProviderBean{}
 
 var _ = Describe("Cache Autoconfig", func() {
 	It("boots default CacheManager from embedded cache.yaml and applies per-cache YAML overrides", func() {
@@ -83,6 +106,9 @@ var _ = Describe("Cache Autoconfig", func() {
 					"flushInterval": "50ms",
 				},
 				"invalidation": map[string]any{
+					"mode":                 "MESSAGING",
+					"broker":               "events",
+					"topic":                "custom:invalidation",
 					"propagateWrites":      true,
 					"propagateDeletes":     true,
 					"propagateClears":      true,
@@ -116,6 +142,9 @@ var _ = Describe("Cache Autoconfig", func() {
 						"flushInterval": "10ms",
 					},
 					"invalidation": map[string]any{
+						"mode":                 "NONE",
+						"broker":               "default",
+						"topic":                "",
 						"propagateWrites":      false,
 						"propagateDeletes":     false,
 						"propagateClears":      false,
@@ -133,6 +162,7 @@ var _ = Describe("Cache Autoconfig", func() {
 		}, "rays.cache")).NotTo(HaveOccurred())
 
 		AddBeamFor(&testClockBean{clk: cachetesting.NewFakeClock(time.Time{})})
+		AddBeamFor(&fakeMessagingProviderBean{ps: messaging.NewFakePubSub()})
 		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
 
 		mgr := GetBeamDefaultInstance[CacheManager]()
@@ -153,10 +183,14 @@ var _ = Describe("Cache Autoconfig", func() {
 		Expect(defCfg.WriteMode).To(Equal(WriteModes.WRITE_AROUND))
 		Expect(defCfg.FailMode).To(Equal(FailModes.FAIL_CLOSED))
 		Expect(defCfg.NegativeCache.Enabled).To(BeTrue())
+		Expect(defCfg.Invalidation.Mode).To(Equal(InvalidationModes.MESSAGING))
+		Expect(defCfg.Invalidation.Broker).To(Equal("events"))
+		Expect(defCfg.Invalidation.Topic).To(Equal("custom:invalidation"))
 		Expect(defCfg.Invalidation.PropagateEvictions).To(BeTrue())
 		Expect(defCfg.Invalidation.PropagateExpirations).To(BeTrue())
 
 		sessCfg := mgr.ConfigFor("sessions")
+		Expect(sessCfg.Invalidation.Mode).To(Equal(InvalidationModes.NONE))
 		Expect(sessCfg.Policy).To(Equal(EvictionPolicies.FIFO))
 		Expect(sessCfg.CustomPolicy).To(Equal("x"))
 		Expect(sessCfg.MaxEntries).To(Equal(0))
@@ -220,8 +254,10 @@ var _ = Describe("Cache Autoconfig", func() {
 			{"defaults": map[string]any{"compression": "NO_SUCH_COMP"}},
 			{"defaults": map[string]any{"writeMode": "NO_SUCH_WRITE"}},
 			{"defaults": map[string]any{"failMode": "NO_SUCH_FAIL"}},
+			{"defaults": map[string]any{"invalidation": map[string]any{"mode": "NO_SUCH_MODE"}}},
 			{"defaults": map[string]any{"shards": 0}},
 			{"caches": map[string]any{"bad": map[string]any{"policy": "NO_SUCH_POLICY"}}},
+			{"caches": map[string]any{"bad": map[string]any{"invalidation": map[string]any{"mode": "NO_SUCH_MODE"}}}},
 			{"caches": map[string]any{"bad": map[string]any{"shards": 0}}},
 		}
 		for _, cfgMap := range invalidConfigs {

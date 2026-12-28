@@ -93,36 +93,63 @@ rays:
 
 ---
 
-## 4. Cross-Instance L1 Invalidation (`InvalidationBus`)
+## 4. Cross-Instance L1 Invalidation (`InvalidationBus` & `rays/pkg/messaging`)
 
-When multiple application instances each maintain a local L1 cache in front of a shared database or L2 store, an instance mutating or clearing data can broadcast an `InvalidationEvent` so peer instances evict their stale L1 entries immediately.
+When multiple application instances each maintain a local L1 cache in front of a shared database or L2 store, an instance mutating or clearing data broadcasts an `InvalidationEvent` on a **best-effort** basis so peer instances can evict their stale L1 entries. Note that publication errors are logged without failing the cache mutation (even under `FAIL_CLOSED`), and native Redis/Valkey Pub/Sub delivery is at-most-once — peers may therefore retain stale L1 entries after a mutation until TTL/TTI expiry or a subsequent invalidation.
 
-### How It Works
+### Built-in Transport Resolution (`invalidation.mode`)
 
-1. Provide a Rays Beam implementing `InvalidationBus`:
-   ```go
-   type InvalidationBus interface {
-       Publish(ctx context.Context, event *InvalidationEvent) Error
-       Subscribe(handler func(context.Context, *InvalidationEvent) Error) Error
-   }
-   ```
-2. On startup, `DefaultCacheManager` automatically subscribes `ApplyRemoteInvalidation` to the bus.
-3. Configure which local events are broadcast per cache in YAML:
-   ```yaml
-   rays:
-     cache:
-       instanceId: "pod-web-1" # Must be distinct per instance (or omit to auto-generate a unique UUID)
-       defaults:
-         invalidation:
-           propagateWrites: true
-           propagateDeletes: true
-           propagateClears: true
-           propagateEvictions: false
-           propagateExpirations: false
-   ```
-4. Incoming events with `event.InstanceID == manager.InstanceID()` are ignored to prevent self-echo loops.
-5. Each target `TieredCache` checks `event.KeyPrefix` before applying the invalidation:
-   - `DELETE` evicts the encoded keys from L1 (and cancels queued write-behind writes for delete reasons, preserving L1-only eviction for `EVICTION`/`EXPIRED` reasons) without rebroadcasting.
-   - `CLEAR` clears L1, advances the local load fence, and resets the cached L2 generation so the next L2 read fetches the new generation. When `WRITE_BEHIND` is enabled, a remote `CLEAR` also discards pending local writes and waits for in-flight batches so discarded writes do not reach L2.
+`rays-cache` provides a single generic `cache.MessagingInvalidationBus` built on top of `rays/pkg/messaging.PubSub` (`WithBroadcast()` + `WithSubscriberID(instanceID)`). Both native L2 Pub/Sub drivers (Redis, Valkey) and external Rays messaging brokers (`messaging.MessagingProvider`, e.g., `rays-windmill`) share this same transport layer.
 
-> **Roadmap (Part 2):** A dedicated Rays messaging adapter implementing `InvalidationBus` will be provided once the Rays messaging project is released, enabling zero-code cross-instance L1 invalidation over Kafka, NATS, Redis Pub/Sub, RabbitMQ, or any Rays messaging transport.
+| Mode | Resolution Behavior |
+| :--- | :--- |
+| `AUTO` *(default)* | 1. Custom `InvalidationBus` Beam if registered → 2. L2 store `NativePubSubProvider` (Redis/Valkey; skipped for `L1Only` caches) → 3. Rays `messaging.MessagingProvider` (`invalidation.broker`) → 4. Disabled gracefully if none is available |
+| `NATIVE` | Requires an attached L2 store implementing `NativePubSubProvider` (Redis/Valkey); fails fast with `CacheConfigurationError` on Memcached or `L1Only` caches |
+| `MESSAGING` | Requires a Rays `messaging.MessagingProvider` Beam and resolves `invalidation.broker` (default `"default"`); fails fast with `CacheConfigurationError` if absent |
+| `NONE` | Disables cross-instance invalidation for the cache |
+
+### Configuration
+
+```yaml
+rays:
+  cache:
+    instanceId: "pod-web-1" # Must be distinct per instance (or omit to auto-generate a unique UUID)
+    defaults:
+      invalidation:
+        mode: AUTO          # AUTO | NATIVE | MESSAGING | NONE
+        broker: "default"   # Rays MessagingProvider broker name
+        topic: ""           # Default: "<keyPrefix>:invalidation"
+        propagateWrites: true
+        propagateDeletes: true
+        propagateClears: true
+        propagateEvictions: false
+        propagateExpirations: false
+```
+
+- **Shared Topic & Deduplication**: By default, caches share `<keyPrefix>:invalidation` (or a custom `invalidation.topic` override). `DefaultCacheManager` deduplicates managed `MessagingInvalidationBus` instances per `(transport, topic)`, subscribes once to `ApplyRemoteInvalidation`, and cleanly closes all subscriptions before closing L2 stores during shutdown. Note that standard Redis/Valkey Pub/Sub channels are server-global (not isolated by logical `db` index), so separate trust domains sharing a broker or Redis server should use distinct `invalidation.topic` names protected by ACLs or separate broker endpoints.
+- **Resilience**: Configuration errors (`NATIVE` on Memcached, `MESSAGING` without `MessagingProvider`, invalid `mode`) always fail fast. For **managed buses** resolved per cache, transient `Subscribe` failures respect the cache's `failMode` (`FAIL_OPEN` logs a warning and continues without a bus; `FAIL_CLOSED` returns the error); by contrast, if a custom `InvalidationBus` Beam fails `Subscribe` during manager startup, startup returns that error even under `FAIL_OPEN`. Malformed incoming payloads are logged and dropped so persistent brokers do not infinite-retry poison messages.
+- **Self-Echo & Prefix Safety**: Incoming events with `event.InstanceID == manager.InstanceID()` are ignored to prevent echo loops, and each target `TieredCache` checks `event.KeyPrefix` before applying the invalidation:
+  - `DELETE` evicts the encoded keys from L1 (and cancels queued write-behind writes for delete reasons, preserving L1-only eviction for `EVICTION`/`EXPIRED` reasons) without rebroadcasting.
+  - `CLEAR` clears L1, advances the local load fence, and resets the cached L2 generation so the next L2 read fetches the new generation. When `WRITE_BEHIND` is enabled, a remote `CLEAR` also discards pending local writes and waits for in-flight batches so discarded writes do not reach L2.
+
+### Custom `InvalidationBus` or Standalone `MessagingInvalidationBus`
+
+You can either register a custom Rays Beam implementing `InvalidationBus` (which takes precedence in `AUTO` mode):
+
+```go
+type InvalidationBus interface {
+    Publish(ctx context.Context, event *InvalidationEvent) Error
+    Subscribe(handler func(context.Context, *InvalidationEvent) Error) Error
+    Close() Error
+}
+```
+
+Or construct `MessagingInvalidationBus` directly with any `messaging.PubSub` (for standalone usage or tests with `messaging.NewFakePubSub()`):
+
+```go
+bus, err := cache.NewMessagingInvalidationBus(
+    pubsub,
+    "myapp:cache:invalidation",
+    cache.WithBusInstanceID("node-1"),
+)
+```

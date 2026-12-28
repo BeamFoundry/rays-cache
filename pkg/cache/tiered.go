@@ -583,7 +583,7 @@ func (c *TieredCache[K, V]) DeleteMany(ctx context.Context, keys []K) Error {
 }
 
 func (c *TieredCache[K, V]) ApplyRemoteInvalidation(ctx context.Context, event *InvalidationEvent) Error {
-	if c.closed.Load() || event == nil {
+	if c.closed.Load() || event == nil || c.cfg.Invalidation.Mode == InvalidationModes.NONE {
 		return nil
 	}
 	if event.InstanceID != "" && event.InstanceID == c.instanceID {
@@ -1228,6 +1228,11 @@ func (c *TieredCache[K, V]) emitClear(ctx context.Context, tier CacheTier, reaso
 	for _, l := range c.listeners {
 		l.OnClear(ctx, ev)
 	}
+}
+
+// InvalidationBus returns the [InvalidationBus] this cache is enrolled on (or nil if none).
+func (c *TieredCache[K, V]) InvalidationBus() InvalidationBus {
+	return c.invalidationBus
 }
 
 func (c *TieredCache[K, V]) runJanitor(interval time.Duration) {

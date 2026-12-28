@@ -119,6 +119,17 @@ type InvalidationReasonEnum struct {
 	EXPIRED InvalidationReason
 }
 
+// InvalidationMode controls which cross-instance invalidation transport a cache uses.
+type InvalidationMode = Enum[InvalidationModeEnum]
+
+// InvalidationModeEnum defines the supported cross-instance invalidation transport modes.
+type InvalidationModeEnum struct {
+	AUTO,
+	NATIVE,
+	MESSAGING,
+	NONE InvalidationMode
+}
+
 const (
 	// CacheErrorName is the default error name for general cache errors.
 	CacheErrorName = "CacheError"
@@ -155,6 +166,8 @@ var (
 	InvalidationActions = InvalidationAction{}.New()
 	// InvalidationReasons provides initialized [InvalidationReason] values.
 	InvalidationReasons = InvalidationReason{}.New()
+	// InvalidationModes provides initialized [InvalidationMode] values.
+	InvalidationModes = InvalidationMode{}.New()
 )
 
 // NewCacheError creates a structured Rays [Error] with the given cache error name.

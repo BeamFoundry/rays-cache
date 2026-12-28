@@ -6,7 +6,7 @@
 **This is an extract of the full documentation available at [rays.bfdy.dev](https://rays.bfdy.dev/rays-cache/).**
 
 **Rays Cache** is the official tiered caching library for the **BeamFoundry Rays** IoC container.
-It provides a type-safe, sharded in-process **L1** cache with **17 built-in eviction policies**, optional distributed **L2** backends (Redis, Valkey, Memcached), repository caching (`@:"Cache{...}"` struct tags & Rays transaction awareness for `rays-orm` and `rays-data-mongo`), OpenTelemetry observability, and a cross-instance invalidation seam.
+It provides a type-safe, sharded in-process **L1** cache with **17 built-in eviction policies**, optional distributed **L2** backends (Redis, Valkey, Memcached), repository caching (`@:"Cache{...}"` struct tags & Rays transaction awareness for `rays-orm` and `rays-data-mongo`), OpenTelemetry observability, and cross-instance L1 invalidation (via Redis/Valkey native Pub/Sub or Rays `pkg/messaging`).
 
 ## Core Architectural Features
 
@@ -18,7 +18,7 @@ It provides a type-safe, sharded in-process **L1** cache with **17 built-in evic
    - `github.com/BeamFoundry/rays-cache/pkg/l2/drivers/memcache` (`gomemcache`)
    - `github.com/BeamFoundry/rays-cache/pkg/contrib/otel` (OpenTelemetry metrics & trace events)
 4. **Repository Caching (`pkg/repo`):** Opt-in `Cacheable` marker interface, Rays-style `@:"Cache{...}"` / `@:"CacheSkip"` / `@:"CacheEvict{...}"` struct tags on derived query fields, entity CRUD synchronization (`RepositoryCache[T, K]`), and Rays `TransactionManager` awareness (bypassing cache reads inside active transactions, deferring cache updates until commit, discarding on rollback).
-5. **Cross-Instance Invalidation Seam (`InvalidationBus`):** Built-in `InvalidationEvent` publishing/subscription with self-echo suppression (`InstanceID`) and key-prefix filtering, ready to wire to any messaging bus.
+5. **Cross-Instance Invalidation (`InvalidationBus` & `rays/pkg/messaging`):** Per-cache `AUTO` / `NATIVE` / `MESSAGING` / `NONE` invalidation modes backed by `MessagingInvalidationBus`, using native Redis/Valkey Pub/Sub by default or falling back to Rays `MessagingProvider` (for Memcached, L1-only, or custom brokers), with self-echo suppression (`InstanceID`) and key-prefix filtering.
 
 ### Simplifying with Dot Imports
 
