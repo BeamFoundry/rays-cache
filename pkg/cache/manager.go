@@ -15,9 +15,27 @@ import (
 	. "github.com/BeamFoundry/rays-cache/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
+	"github.com/BeamFoundry/rays/pkg/messaging"
 )
 
-const defaultL2Instance = "primary"
+const (
+	defaultL2Instance         = "primary"
+	defaultInvalidationBroker = "default"
+	invalidationTopicSuffix   = ":invalidation"
+)
+
+// ManagerOption configures optional dependencies on [DefaultCacheManager].
+type ManagerOption func(*DefaultCacheManager)
+
+// WithMessagingProvider attaches a Rays [messaging.MessagingProvider] used to resolve
+// [MessagingInvalidationBus] instances for caches using MESSAGING or AUTO fallback mode.
+func WithMessagingProvider(provider messaging.MessagingProvider) ManagerOption {
+	return func(m *DefaultCacheManager) {
+		if provider != nil {
+			m.messagingProvider = OptionalOf(provider)
+		}
+	}
+}
 
 // ManagerConfig holds the top-level settings for [DefaultCacheManager].
 type ManagerConfig struct {
@@ -31,19 +49,22 @@ type ManagerConfig struct {
 // or constructed directly with [NewCacheManager].
 type DefaultCacheManager struct {
 	Manager
-	invalidationBus Optional[InvalidationBus]
-	clock           Clock
-	logger          Logging
-	caches          map[string]UntypedCache
-	namedConfigs    map[string]CacheConfig
-	l2Engines       map[string]L2StoreEngine
-	l2Stores        map[string]L2Store
-	instanceID      string
-	keyPrefix       string
-	listeners       []CacheEventListener
-	defaults        CacheConfig
-	mu              sync.RWMutex
-	closed          bool
+	invalidationBus   Optional[InvalidationBus]
+	messagingProvider Optional[messaging.MessagingProvider]
+	clock             Clock
+	logger            Logging
+	caches            map[string]UntypedCache
+	namedConfigs      map[string]CacheConfig
+	l2Engines         map[string]L2StoreEngine
+	l2Stores          map[string]L2Store
+	managedBuses      map[string]InvalidationBus
+	instanceID        string
+	keyPrefix         string
+	listeners         []CacheEventListener
+	defaults          CacheConfig
+	mu                sync.RWMutex
+	busMu             sync.Mutex
+	closed            bool
 }
 
 // NewCacheManager constructs a [DefaultCacheManager] with the provided configuration and dependencies.
@@ -54,6 +75,7 @@ func NewCacheManager(
 	bus Optional[InvalidationBus],
 	clock Clock,
 	logger Logging,
+	opts ...ManagerOption,
 ) *DefaultCacheManager {
 	if cfg == nil {
 		cfg = &ManagerConfig{}
@@ -77,12 +99,13 @@ func NewCacheManager(
 	maps.Copy(named, cfg.NamedConfigs)
 	engines := make(map[string]L2StoreEngine, len(l2Engines))
 	maps.Copy(engines, l2Engines)
-	return &DefaultCacheManager{
+	mgr := &DefaultCacheManager{
 		defaults:        defaults,
 		namedConfigs:    named,
 		caches:          make(map[string]UntypedCache),
 		l2Engines:       engines,
 		l2Stores:        make(map[string]L2Store),
+		managedBuses:    make(map[string]InvalidationBus),
 		listeners:       append([]CacheEventListener(nil), listeners...),
 		invalidationBus: bus,
 		clock:           clock,
@@ -90,6 +113,12 @@ func NewCacheManager(
 		instanceID:      instanceID,
 		keyPrefix:       keyPrefix,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(mgr)
+		}
+	}
+	return mgr
 }
 
 // SubscribeInvalidation subscribes the manager to its configured [InvalidationBus], if present.
@@ -114,6 +143,147 @@ func (m *DefaultCacheManager) EventListeners() []CacheEventListener {
 
 func (m *DefaultCacheManager) InvalidationBus() Optional[InvalidationBus] {
 	return m.invalidationBus
+}
+
+// ResolveInvalidationBus resolves the effective [InvalidationBus] for a cache based on its
+// [InvalidationConfig.Mode] (AUTO, NATIVE, MESSAGING, NONE), optional L2 store, and
+// Rays [messaging.MessagingProvider]. Managed [MessagingInvalidationBus] instances are
+// deduplicated per (transport, topic) and subscribed once to [DefaultCacheManager.ApplyRemoteInvalidation].
+func (m *DefaultCacheManager) ResolveInvalidationBus(
+	cfg *CacheConfig,
+	keyPrefix string,
+	l2Store Optional[L2Store],
+) (Optional[InvalidationBus], Error) {
+	if cfg == nil {
+		def := m.defaults
+		cfg = &def
+	}
+	mode := cfg.Invalidation.Mode
+	if mode == InvalidationModes.NONE {
+		return OptionalEmpty[InvalidationBus](), nil
+	}
+
+	topic := strings.TrimSpace(cfg.Invalidation.Topic)
+	if topic == "" {
+		pfx := strings.TrimSpace(keyPrefix)
+		if pfx == "" {
+			pfx = m.keyPrefix
+		}
+		topic = pfx + invalidationTopicSuffix
+	}
+
+	switch mode {
+	case InvalidationModes.NATIVE:
+		store, hasStore := l2Store.Get()
+		if !hasStore {
+			return OptionalEmpty[InvalidationBus](), NewCacheError(
+				CacheConfigErrorName,
+				"native invalidation mode requires an L2 store",
+			)
+		}
+		nativeProvider, hasNative := store.(NativePubSubProvider)
+		if !hasNative {
+			return OptionalEmpty[InvalidationBus](), NewCacheError(
+				CacheConfigErrorName,
+				"L2 store does not support native Pub/Sub invalidation",
+				"store", store.Name(),
+			)
+		}
+		return m.getOrCreateManagedBus("native:"+store.Name(), topic, nativeProvider.PubSub(), cfg.FailMode)
+
+	case InvalidationModes.MESSAGING:
+		mp, hasMP := m.messagingProvider.Get()
+		if !hasMP {
+			return OptionalEmpty[InvalidationBus](), NewCacheError(
+				CacheConfigErrorName,
+				"messaging invalidation mode requires a Rays MessagingProvider",
+			)
+		}
+		broker := strings.TrimSpace(cfg.Invalidation.Broker)
+		if broker == "" {
+			broker = defaultInvalidationBroker
+		}
+		ps, err := mp.Provide(broker)
+		if err != nil {
+			return OptionalEmpty[InvalidationBus](), err
+		}
+		return m.getOrCreateManagedBus("messaging:"+broker, topic, ps, cfg.FailMode)
+
+	default: // AUTO
+		if bus, ok := m.invalidationBus.Get(); ok {
+			return OptionalOf(bus), nil
+		}
+		if store, hasStore := l2Store.Get(); hasStore {
+			if nativeProvider, hasNative := store.(NativePubSubProvider); hasNative {
+				return m.getOrCreateManagedBus("native:"+store.Name(), topic, nativeProvider.PubSub(), cfg.FailMode)
+			}
+		}
+		if mp, hasMP := m.messagingProvider.Get(); hasMP {
+			broker := strings.TrimSpace(cfg.Invalidation.Broker)
+			if broker == "" {
+				broker = defaultInvalidationBroker
+			}
+			ps, err := mp.Provide(broker)
+			if err != nil {
+				return OptionalEmpty[InvalidationBus](), err
+			}
+			return m.getOrCreateManagedBus("messaging:"+broker, topic, ps, cfg.FailMode)
+		}
+		return OptionalEmpty[InvalidationBus](), nil
+	}
+}
+
+func (m *DefaultCacheManager) getOrCreateManagedBus(
+	transportKey string,
+	topic string,
+	ps messaging.PubSub,
+	failMode FailMode,
+) (Optional[InvalidationBus], Error) {
+	m.busMu.Lock()
+	defer m.busMu.Unlock()
+
+	m.mu.RLock()
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed {
+		return OptionalEmpty[InvalidationBus](), NewCacheError(CacheClosedErrorName, "cache manager is closed")
+	}
+
+	busKey := transportKey + "|" + topic
+	if existing, ok := m.managedBuses[busKey]; ok {
+		return OptionalOf(existing), nil
+	}
+
+	bus, err := NewMessagingInvalidationBus(
+		ps,
+		topic,
+		WithBusInstanceID(m.instanceID),
+		WithBusLogger(m.logger),
+	)
+	if err != nil {
+		return OptionalEmpty[InvalidationBus](), err
+	}
+
+	if subErr := bus.Subscribe(m.ApplyRemoteInvalidation); subErr != nil {
+		//nolint:errcheck // Best-effort cleanup of failed subscription
+		_ = bus.Close()
+		if failMode == FailModes.FAIL_CLOSED {
+			return OptionalEmpty[InvalidationBus](), subErr
+		}
+		if m.logger != nil {
+			m.logger.WarnContext(
+				context.Background(),
+				"Failed to subscribe cache invalidation bus; continuing without cross-instance invalidation",
+				"transport", transportKey,
+				"topic", topic,
+				"error", subErr.Error(),
+			)
+		}
+		return OptionalEmpty[InvalidationBus](), nil
+	}
+
+	m.managedBuses[busKey] = bus
+	return OptionalOf[InvalidationBus](bus), nil
 }
 
 func (m *DefaultCacheManager) ConfigFor(name string) CacheConfig {
@@ -269,9 +439,27 @@ func (m *DefaultCacheManager) Close() Error {
 	}
 	m.mu.Unlock()
 
+	m.busMu.Lock()
+	buses := make([]InvalidationBus, 0, len(m.managedBuses))
+	for _, b := range m.managedBuses {
+		buses = append(buses, b)
+	}
+	m.managedBuses = nil
+	m.busMu.Unlock()
+
 	var firstErr Error
 	for _, c := range caches {
 		if err := c.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, b := range buses {
+		if err := b.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if customBus, ok := m.invalidationBus.Get(); ok {
+		if err := customBus.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -330,7 +518,7 @@ func GetCache[K comparable, V any](
 		cfg = *o.Config
 	}
 
-	resolvedOpts := make([]CacheOption[K, V], 0, len(opts)+8)
+	resolvedOpts := make([]CacheOption[K, V], 0, len(opts)+9)
 	resolvedOpts = append(resolvedOpts,
 		WithConfig[K, V](cfg),
 		WithInstanceID[K, V](manager.InstanceID()),
@@ -339,9 +527,6 @@ func GetCache[K comparable, V any](
 		WithLogger[K, V](manager.Logger()),
 		WithEventListeners[K, V](manager.EventListeners()...),
 	)
-	if bus, ok := manager.InvalidationBus().Get(); ok {
-		resolvedOpts = append(resolvedOpts, WithInvalidationBus[K, V](bus))
-	}
 	if o.Codec == nil {
 		c, err := manager.ResolveCodec(cfg.Codec, cfg.Compression)
 		if err != nil {
@@ -349,13 +534,30 @@ func GetCache[K comparable, V any](
 		}
 		resolvedOpts = append(resolvedOpts, WithCodec[K, V](c))
 	}
+	var resolvedL2 Optional[L2Store]
 	if !o.DisableL2 && o.L2Store == nil && cfg.L2.Provider != "" {
 		l2Opt, err := manager.ResolveL2(cfg.L2.Provider)
 		if err != nil {
 			return nil, err
 		}
-		if store, ok := l2Opt.Get(); ok {
+		resolvedL2 = l2Opt
+		if store, ok := resolvedL2.Get(); ok {
 			resolvedOpts = append(resolvedOpts, WithL2Store[K, V](store))
+		}
+	} else if !o.DisableL2 && o.L2Store != nil {
+		resolvedL2 = OptionalOf(o.L2Store)
+	}
+	if o.InvalidationBus == nil {
+		effectivePrefix := manager.KeyPrefix()
+		if o.KeyPrefix != "" {
+			effectivePrefix = o.KeyPrefix
+		}
+		busOpt, err := manager.ResolveInvalidationBus(&cfg, effectivePrefix, resolvedL2)
+		if err != nil {
+			return nil, err
+		}
+		if bus, ok := busOpt.Get(); ok {
+			resolvedOpts = append(resolvedOpts, WithInvalidationBus[K, V](bus))
 		}
 	}
 	resolvedOpts = append(resolvedOpts, opts...)

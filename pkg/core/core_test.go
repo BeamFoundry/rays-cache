@@ -140,11 +140,16 @@ var _ = Describe("Core types, config, and key encoding", func() {
 
 		It("evaluates InvalidationConfig.ShouldPropagate for all reasons", func() {
 			ic := DefaultCacheConfig().Invalidation
+			Expect(ic.Mode).To(Equal(InvalidationModes.AUTO))
+			Expect(ic.Broker).To(Equal("default"))
 			Expect(ic.ShouldPropagate(InvalidationReasons.WRITE)).To(BeTrue())
 			Expect(ic.ShouldPropagate(InvalidationReasons.DELETE)).To(BeTrue())
 			Expect(ic.ShouldPropagate(InvalidationReasons.CLEAR)).To(BeTrue())
 			Expect(ic.ShouldPropagate(InvalidationReasons.EVICTION)).To(BeFalse())
 			Expect(ic.ShouldPropagate(InvalidationReasons.EXPIRED)).To(BeFalse())
+
+			ic.Mode = InvalidationModes.NONE
+			Expect(ic.ShouldPropagate(InvalidationReasons.WRITE)).To(BeFalse())
 		})
 
 		It("applies entry and cache functional options and adapter funcs", func() {

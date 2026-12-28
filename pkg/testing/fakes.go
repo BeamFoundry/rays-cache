@@ -259,10 +259,12 @@ func (s *FakeL2Store) Close() Error {
 type RecordingInvalidationBus struct {
 	pubErr   Error
 	subErr   Error
+	closeErr Error
 	events   []InvalidationEvent
 	handlers []func(context.Context, *InvalidationEvent) Error
 	mu       sync.Mutex
 	fanOut   bool
+	closed   bool
 }
 
 // NewRecordingInvalidationBus creates a [RecordingInvalidationBus].
@@ -281,6 +283,26 @@ func (b *RecordingInvalidationBus) SetSubscribeError(err Error) {
 	b.mu.Lock()
 	b.subErr = err
 	b.mu.Unlock()
+}
+
+func (b *RecordingInvalidationBus) SetCloseError(err Error) {
+	b.mu.Lock()
+	b.closeErr = err
+	b.mu.Unlock()
+}
+
+func (b *RecordingInvalidationBus) Closed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
+}
+
+func (b *RecordingInvalidationBus) Close() Error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	b.handlers = nil
+	return b.closeErr
 }
 
 func (b *RecordingInvalidationBus) Publish(ctx context.Context, event *InvalidationEvent) Error {

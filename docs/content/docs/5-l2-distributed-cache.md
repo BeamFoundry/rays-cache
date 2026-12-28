@@ -83,6 +83,7 @@ Implement either interface as a Rays Beam to customize client options or TLS per
 ### Operational Notes
 - `Get` and `GetMany` pipeline `GET` + `PTTL` to report remaining L2 TTL for accurate L1 backfill clamping; expired keys (`PTTL == -2` or `0`) are treated as misses.
 - `Delete` pipelines single-key `DEL` commands so `DeleteMany` works seamlessly across Redis Cluster hash slots.
+- **Native Pub/Sub Invalidation**: `Store` implements `NativePubSubProvider` (`PubSub() messaging.PubSub`) using standard `PUBLISH`/`SUBSCRIBE` over the store's client (reusing TLS, auth, and Sentinel/Cluster configuration automatically). Under default `invalidation.mode: AUTO`, caches backed by Redis automatically propagate L1 invalidations over Redis Pub/Sub.
 
 ---
 
@@ -123,6 +124,7 @@ rays:
 ### Operational Notes
 - Positive sub-millisecond TTLs are normalized up to `1ms` before invoking `PX` so Valkey never rejects them as `PX 0`.
 - `Delete` uses `DoMulti` with per-key `DEL` commands for full Valkey Cluster slot compatibility.
+- **Native Pub/Sub Invalidation**: `Store` implements `NativePubSubProvider` (`PubSub() messaging.PubSub`) using standard `PUBLISH`/`SUBSCRIBE` over the store's client. Under default `invalidation.mode: AUTO`, caches backed by Valkey automatically propagate L1 invalidations over Valkey Pub/Sub.
 
 ---
 
@@ -161,6 +163,7 @@ rays:
 - **Key Safety**: Keys longer than 250 bytes or containing whitespace/control characters are deterministically hashed (`mc:sha256:<hex>`) consistently across all operations.
 - **Expiration**: Relative TTLs up to 30 days are passed as seconds; longer TTLs are converted to bounded Unix timestamps per the Memcached protocol. Because Memcached's `GET` protocol does not return a key's remaining TTL, L1 backfill clamping does not apply to Memcached — a value backfilled shortly before L2 expiry stays in L1 for the configured L1 TTL and can outlive the L2 entry.
 - **Generation Recovery**: When a generation key is missing/evicted in Memcached, the driver atomically seeds a fresh random 60-bit non-zero generation via `Add` so surviving entries from a previous generation are not re-exposed under generation `0`.
+- **Cross-Instance Invalidation**: Memcached has no native Pub/Sub protocol. Under `invalidation.mode: AUTO`, caches backed by Memcached automatically fall back to a registered Rays `messaging.MessagingProvider` (e.g., Kafka, NATS, Redis Streams, or RabbitMQ via `rays-windmill`), or run locally if no `MessagingProvider` is configured.
 
 ---
 

@@ -81,6 +81,9 @@ rays:
         batchSize: 64
         flushInterval: 100ms
       invalidation:
+        mode: AUTO            # AUTO | NATIVE | MESSAGING | NONE
+        broker: "default"     # Rays MessagingProvider broker name
+        topic: ""             # default: "<keyPrefix>:invalidation"
         propagateWrites: true
         propagateDeletes: true
         propagateClears: true
@@ -135,8 +138,8 @@ Custom policies:
 
 ## 6. L2 Driver & OTel Sub-Modules
 
-- **Redis (`pkg/l2/drivers/redis`)**: `rays.cache.l2.redis.<instance>` (`host`, `port`, `addrs`, `masterName`, `username`, `password`, `clientName`, `db`, `poolSize`, `dialTimeout`, `readTimeout`, `writeTimeout`). Implements `L2StoreEngine` (`Qualifier:"redis"`). Supports `RedisConfigOverride` and `RedisTLSConfigProvider` Beams. Uses per-key pipelined `DEL` for cluster safety and treats PTTL `-2` / `0` as expired misses.
-- **Valkey (`pkg/l2/drivers/valkey`)**: `rays.cache.l2.valkey.<instance>` (`host`, `port`, `addrs`, `username`, `password`, `clientName`, `db`). Implements `L2StoreEngine` (`Qualifier:"valkey"`). Supports `ValkeyConfigOverride` and `ValkeyTLSConfigProvider` Beams. Normalizes positive sub-millisecond TTLs to `1ms` for `PX`.
+- **Redis (`pkg/l2/drivers/redis`)**: `rays.cache.l2.redis.<instance>` (`host`, `port`, `addrs`, `masterName`, `username`, `password`, `clientName`, `db`, `poolSize`, `dialTimeout`, `readTimeout`, `writeTimeout`). Implements `L2StoreEngine` (`Qualifier:"redis"`) and `NativePubSubProvider` (native `PUBLISH`/`SUBSCRIBE` `messaging.PubSub` reusing the store's client). Supports `RedisConfigOverride` and `RedisTLSConfigProvider` Beams. Uses per-key pipelined `DEL` for cluster safety and treats PTTL `-2` / `0` as expired misses.
+- **Valkey (`pkg/l2/drivers/valkey`)**: `rays.cache.l2.valkey.<instance>` (`host`, `port`, `addrs`, `username`, `password`, `clientName`, `db`). Implements `L2StoreEngine` (`Qualifier:"valkey"`) and `NativePubSubProvider` (native `PUBLISH`/`SUBSCRIBE` `messaging.PubSub` reusing the store's client via `Dedicate()` + `SetPubSubHooks`). Supports `ValkeyConfigOverride` and `ValkeyTLSConfigProvider` Beams. Normalizes positive sub-millisecond TTLs to `1ms` for `PX`.
 - **Memcached (`pkg/l2/drivers/memcache`)**: `rays.cache.l2.memcache.<instance>` (`host`, `port`, `servers`, `timeout`, `maxIdleConns`). Implements `L2StoreEngine` (`Qualifier:"memcache"`). Supports `MemcacheConfigOverride`. Deterministically hashes unsafe or `>250`-byte keys, converts `>30d` TTLs to Unix timestamps, and seeds missing generation records with random 60-bit non-zero seeds via atomic `Add`.
 - **OpenTelemetry (`pkg/contrib/otel`)**: Reads `rays.cache.otel.{withoutMetrics,withoutTraces}`. Records `rays.cache.{hits,misses,sets,evictions,deletes,clears,l2.errors}` counters and attaches span events to recording spans (falling back to short spans for non-recording contexts).
 
@@ -166,11 +169,18 @@ Designed to be embedded by `rays-orm` and `rays-data-mongo`:
 
 ---
 
-## 8. Cross-Instance Invalidation Seam
+## 8. Cross-Instance Invalidation (`InvalidationBus` & `rays/pkg/messaging`)
 
-- Implement `InvalidationBus` (`Publish` / `Subscribe`) as a Rays Beam to broadcast local writes/deletes/clears (and optionally evictions/expirations) across instances.
+- `InvalidationBus` (`Publish` / `Subscribe` / `Close`) broadcasts local writes/deletes/clears (and optionally evictions/expirations) across instances.
+- `cache.MessagingInvalidationBus` implements `InvalidationBus` on top of any `rays/pkg/messaging.PubSub` using `messaging.WithBroadcast()`, `messaging.WithSubscriberID(instanceID)`, and `messaging.DefaultMarshaler()` (JSON), dropping malformed payloads with a warning log and closing its own subscriptions without closing borrowed broker clients.
+- L2 drivers with native pub/sub (Redis, Valkey, and future Olric) implement optional `NativePubSubProvider` (`PubSub() messaging.PubSub`) returning a broadcast-only `messaging.PubSub` (rejecting `WithConsumerGroup`).
+- `DefaultCacheManager.ResolveInvalidationBus` resolves buses per cache according to `invalidation.mode`:
+  - `AUTO` *(default)*: custom `InvalidationBus` Beam → L2 `NativePubSubProvider` (skipped for `L1Only` caches) → Rays `messaging.MessagingProvider` (`invalidation.broker`, default `"default"`) → disabled if none.
+  - `NATIVE`: requires an attached `L2Store` implementing `NativePubSubProvider` (fails fast with `CacheConfigError` on Memcached or `L1Only`).
+  - `MESSAGING`: requires a Rays `messaging.MessagingProvider` (fails fast with `CacheConfigError` if absent).
+  - `NONE`: disables invalidation for the cache.
+- Managed `MessagingInvalidationBus` instances are deduplicated per `(transport, topic)` (default topic `<keyPrefix>:invalidation`, overridable via `invalidation.topic`), subscribed once to `DefaultCacheManager.ApplyRemoteInvalidation`, and closed before L2 stores during `DefaultCacheManager.Close()`. Transient `Subscribe` failures follow `FailMode` (`FAIL_OPEN` logs warning & continues without bus; `FAIL_CLOSED` returns error), while configuration errors always fail fast.
 - `DefaultCacheManager.ApplyRemoteInvalidation` ignores self-echoes (`event.InstanceID == m.instanceID`), routes by `CacheName` (or all caches when empty), and each `TieredCache` validates `event.KeyPrefix` before evicting L1 / invalidating L2 generation.
-- **Roadmap Part 2**: A dedicated Rays messaging adapter will wire `InvalidationBus` automatically once the Rays messaging project lands.
 
 ---
 

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 
 	. "github.com/BeamFoundry/rays-cache/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/core"
+	. "github.com/BeamFoundry/rays/pkg/lang"
+	"github.com/BeamFoundry/rays/pkg/messaging"
 	. "github.com/BeamFoundry/rays/pkg/testing"
 )
 
@@ -25,15 +28,20 @@ func TestValkeyDriver(t *testing.T) {
 
 type fakeValkeyClient struct {
 	vk.Client
-	getErr  error
-	setErr  error
-	delErr  error
-	incrErr error
-	data    map[string][]byte
-	ttls    map[string]int64
-	gens    map[string]int64
-	rawGen  map[string]string
-	closed  bool
+	getErr      error
+	setErr      error
+	delErr      error
+	incrErr     error
+	pubErr      error
+	subErr      error
+	onSubscribe func()
+	data        map[string][]byte
+	ttls        map[string]int64
+	gens        map[string]int64
+	rawGen      map[string]string
+	subs        map[string][]*fakeDedicatedValkeyClient
+	subMu       sync.Mutex
+	closed      bool
 }
 
 func newFakeValkeyClient() *fakeValkeyClient {
@@ -42,6 +50,73 @@ func newFakeValkeyClient() *fakeValkeyClient {
 		ttls:   make(map[string]int64),
 		gens:   make(map[string]int64),
 		rawGen: make(map[string]string),
+		subs:   make(map[string][]*fakeDedicatedValkeyClient),
+	}
+}
+
+func (f *fakeValkeyClient) Dedicate() (client vk.DedicatedClient, cancel func()) {
+	dc := &fakeDedicatedValkeyClient{parent: f}
+	return dc, func() {}
+}
+
+type fakeDedicatedValkeyClient struct {
+	vk.DedicatedClient
+	parent   *fakeValkeyClient
+	hooks    vk.PubSubHooks
+	hookDone chan error
+	mu       sync.Mutex
+}
+
+func (d *fakeDedicatedValkeyClient) B() vk.Builder {
+	return mock.NewClient(nil).B()
+}
+
+func (d *fakeDedicatedValkeyClient) SetPubSubHooks(hooks vk.PubSubHooks) <-chan error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.hookDone != nil {
+		close(d.hookDone)
+		d.hookDone = nil
+	}
+	d.hooks = hooks
+	if hooks.OnMessage == nil && hooks.OnSubscription == nil {
+		return nil
+	}
+	ch := make(chan error, 1)
+	d.hookDone = ch
+	return ch
+}
+
+func (d *fakeDedicatedValkeyClient) Do(_ context.Context, cmd vk.Completed) vk.ValkeyResult {
+	args := cmd.Commands()
+	switch args[0] {
+	case "SUBSCRIBE":
+		if d.parent.onSubscribe != nil {
+			d.parent.onSubscribe()
+		}
+		if d.parent.subErr != nil {
+			return mock.ErrorResult(d.parent.subErr)
+		}
+		ch := args[1]
+		d.parent.subMu.Lock()
+		d.parent.subs[ch] = append(d.parent.subs[ch], d)
+		d.parent.subMu.Unlock()
+		return mock.Result(mock.ValkeyString("OK"))
+	case "UNSUBSCRIBE":
+		ch := args[1]
+		d.parent.subMu.Lock()
+		list := d.parent.subs[ch]
+		filtered := list[:0]
+		for _, item := range list {
+			if item != d {
+				filtered = append(filtered, item)
+			}
+		}
+		d.parent.subs[ch] = filtered
+		d.parent.subMu.Unlock()
+		return mock.Result(mock.ValkeyString("OK"))
+	default:
+		return mock.Result(mock.ValkeyString("OK"))
 	}
 }
 
@@ -117,6 +192,24 @@ func (f *fakeValkeyClient) exec(cmd vk.Completed) vk.ValkeyResult {
 		f.gens[key]++
 		f.data[key] = []byte(strconv.FormatInt(f.gens[key], 10))
 		return mock.Result(mock.ValkeyInt64(f.gens[key]))
+	case "PUBLISH":
+		if f.pubErr != nil {
+			return mock.ErrorResult(f.pubErr)
+		}
+		ch := args[1]
+		msg := args[2]
+		f.subMu.Lock()
+		targets := append([]*fakeDedicatedValkeyClient(nil), f.subs[ch]...)
+		f.subMu.Unlock()
+		for _, dc := range targets {
+			dc.mu.Lock()
+			fn := dc.hooks.OnMessage
+			dc.mu.Unlock()
+			if fn != nil {
+				fn(vk.PubSubMessage{Channel: ch, Message: msg})
+			}
+		}
+		return mock.Result(mock.ValkeyInt64(int64(len(targets))))
 	default:
 		return mock.Result(mock.ValkeyString("OK"))
 	}
@@ -302,5 +395,95 @@ var _ = Describe("Valkey L2Store Driver", func() {
 
 		emptyProps := &ValkeyConfigurationProperties{}
 		Expect(emptyProps.optionsFor("missing").InitAddress).To(Equal([]string{"127.0.0.1:6379"}))
+	})
+
+	It("exposes native Valkey PUBLISH/SUBSCRIBE via NativePubSubProvider and handles all edge cases", func() {
+		ctx := context.Background()
+		fake := newFakeValkeyClient()
+		store := NewStoreWithClient("pubsub", fake)
+		ps := store.PubSub()
+		Expect(ps).NotTo(BeNil())
+
+		// Validation errors
+		Expect(ps.Publish(ctx, " ", messaging.NewMessage("", []byte("x")))).To(HaveOccurred())
+		Expect(ps.Publish(ctx, "t", nil)).To(HaveOccurred())
+		Expect(ps.PublishBatch(ctx, " ", nil)).To(HaveOccurred())
+		Expect(ps.PublishBatch(ctx, "t", nil)).NotTo(HaveOccurred())
+		Expect(ps.PublishBatch(ctx, "t", []*messaging.Message{nil})).To(HaveOccurred())
+		_, err := ps.Subscribe(ctx, " ", func(_ context.Context, _ *messaging.Message) Error { return nil })
+		Expect(err).To(HaveOccurred())
+		_, err = ps.Subscribe(ctx, "t", nil)
+		Expect(err).To(HaveOccurred())
+		_, err = ps.Subscribe(ctx, "t", func(_ context.Context, _ *messaging.Message) Error { return nil }, messaging.WithBroadcast(), messaging.WithConsumerGroup("g1"))
+		Expect(err).To(HaveOccurred())
+		_, err = ps.Subscribe(ctx, "t", func(_ context.Context, _ *messaging.Message) Error { return nil }, messaging.WithConsumerGroup("g1"))
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingConfigErrorName))
+
+		// Subscribe error propagation
+		fake.subErr = errors.New("sub boom")
+		_, err = ps.Subscribe(ctx, "rays:inv", func(_ context.Context, _ *messaging.Message) Error { return nil })
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingSubscribeErrorName))
+		fake.subErr = nil
+
+		// Subscribe, Publish, PublishBatch (including nil ctx) deliver messages
+		got := make(chan string, 4)
+		//nolint:staticcheck // Intentionally testing nil-context normalization
+		sub, err := ps.Subscribe(nil, "rays:inv", func(_ context.Context, m *messaging.Message) Error {
+			got <- string(m.Payload)
+			return nil
+		}, messaging.WithBroadcast())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sub.Topic()).To(Equal("rays:inv"))
+
+		//nolint:staticcheck // Intentionally testing nil-context normalization
+		Expect(ps.Publish(nil, "rays:inv", messaging.NewMessage("", []byte("v1")))).NotTo(HaveOccurred())
+		//nolint:staticcheck // Intentionally testing nil-context normalization
+		Expect(ps.PublishBatch(nil, "rays:inv", []*messaging.Message{
+			messaging.NewMessage("", []byte("v2")),
+			messaging.NewMessage("", []byte("v3")),
+		})).NotTo(HaveOccurred())
+
+		Eventually(got, time.Second).Should(Receive(Equal("v1")))
+		Eventually(got, time.Second).Should(Receive(Equal("v2")))
+		Eventually(got, time.Second).Should(Receive(Equal("v3")))
+
+		// Publish & PublishBatch error propagation
+		fake.pubErr = errors.New("pub boom")
+		Expect(ps.Publish(ctx, "rays:inv", messaging.NewMessage("", []byte("x")))).To(HaveOccurred())
+		Expect(ps.PublishBatch(ctx, "rays:inv", []*messaging.Message{messaging.NewMessage("", []byte("x"))})).To(HaveOccurred())
+		fake.pubErr = nil
+
+		// Second subscription closed automatically by PubSub.Close
+		_, err = ps.Subscribe(ctx, "rays:inv2", func(_ context.Context, _ *messaging.Message) Error { return nil })
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(sub.Close()).NotTo(HaveOccurred())
+		Expect(sub.Close()).NotTo(HaveOccurred())
+
+		Expect(ps.Close()).NotTo(HaveOccurred())
+		Expect(ps.Close()).NotTo(HaveOccurred())
+
+		// Closed pubsub rejects Publish, PublishBatch, Subscribe
+		Expect(ps.Publish(ctx, "t", messaging.NewMessage("", []byte("x"))).Name()).To(Equal(messaging.MessagingClosedErrorName))
+		Expect(ps.PublishBatch(ctx, "t", []*messaging.Message{messaging.NewMessage("", []byte("x"))}).Name()).To(Equal(messaging.MessagingClosedErrorName))
+		_, err = ps.Subscribe(ctx, "t", func(_ context.Context, _ *messaging.Message) Error { return nil })
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingClosedErrorName))
+
+		// Concurrent Close during SUBSCRIBE closes the new subscription and returns MessagingClosedError
+		fake2 := newFakeValkeyClient()
+		store2 := NewStoreWithClient("conc", fake2)
+		ps2 := store2.PubSub()
+		fake2.onSubscribe = func() {
+			Expect(ps2.Close()).NotTo(HaveOccurred())
+		}
+		_, err = ps2.Subscribe(ctx, "conc", func(_ context.Context, _ *messaging.Message) Error { return nil })
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingClosedErrorName))
+
+		Expect(store.Close()).NotTo(HaveOccurred())
+		Expect(store2.Close()).NotTo(HaveOccurred())
 	})
 })

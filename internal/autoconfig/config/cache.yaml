@@ -30,6 +30,9 @@ rays:
         batchSize: 64
         flushInterval: 100ms
       invalidation:
+        mode: AUTO
+        broker: "default"
+        topic: ""
         propagateWrites: true
         propagateDeletes: true
         propagateClears: true

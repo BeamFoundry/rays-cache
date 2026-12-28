@@ -6,6 +6,7 @@ import (
 
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
+	"github.com/BeamFoundry/rays/pkg/messaging"
 )
 
 // Cacheable is a marker interface embedded in repository structs (with optional struct tags
@@ -131,6 +132,12 @@ type L2StoreEngine interface {
 	Store(instance string) (L2Store, Error)
 }
 
+// NativePubSubProvider is optionally implemented by an [L2Store] (such as Redis, Valkey,
+// or Olric) that exposes native Pub/Sub messaging for cross-instance L1 invalidation.
+type NativePubSubProvider interface {
+	PubSub() messaging.PubSub
+}
+
 // CacheStatsSnapshot is an immutable point-in-time view of cache counters.
 type CacheStatsSnapshot struct {
 	L1Hits      int64
@@ -230,6 +237,7 @@ type InvalidationEvent struct {
 type InvalidationBus interface {
 	Publish(ctx context.Context, event *InvalidationEvent) Error
 	Subscribe(handler func(context.Context, *InvalidationEvent) Error) Error
+	Close() Error
 }
 
 // UntypedCache exposes key-type-erased administrative and invalidation operations registered in [CacheManager].
@@ -275,6 +283,7 @@ type CacheManager interface {
 	ResolveCodec(codecType CodecType, compression CompressionType) (Codec, Error)
 	EventListeners() []CacheEventListener
 	InvalidationBus() Optional[InvalidationBus]
+	ResolveInvalidationBus(cfg *CacheConfig, keyPrefix string, l2Store Optional[L2Store]) (Optional[InvalidationBus], Error)
 	Clock() Clock
 	Logger() Logging
 	ApplyRemoteInvalidation(ctx context.Context, event *InvalidationEvent) Error
