@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,20 +29,23 @@ func TestValkeyDriver(t *testing.T) {
 
 type fakeValkeyClient struct {
 	vk.Client
-	getErr      error
-	setErr      error
-	delErr      error
-	incrErr     error
-	pubErr      error
-	subErr      error
-	onSubscribe func()
-	data        map[string][]byte
-	ttls        map[string]int64
-	gens        map[string]int64
-	rawGen      map[string]string
-	subs        map[string][]*fakeDedicatedValkeyClient
-	subMu       sync.Mutex
-	closed      bool
+	getErr       error
+	setErr       error
+	delErr       error
+	incrErr      error
+	pubErr       error
+	subErr       error
+	subErrFn     func() error
+	onSubscribe  func()
+	poolSlots    chan struct{}
+	data         map[string][]byte
+	ttls         map[string]int64
+	gens         map[string]int64
+	rawGen       map[string]string
+	subs         map[string][]*fakeDedicatedValkeyClient
+	subMu        sync.Mutex
+	releasedPool atomic.Int32
+	closed       bool
 }
 
 func newFakeValkeyClient() *fakeValkeyClient {
@@ -55,8 +59,37 @@ func newFakeValkeyClient() *fakeValkeyClient {
 }
 
 func (f *fakeValkeyClient) Dedicate() (client vk.DedicatedClient, cancel func()) {
+	if f.poolSlots != nil {
+		f.poolSlots <- struct{}{}
+	}
 	dc := &fakeDedicatedValkeyClient{parent: f}
-	return dc, func() {}
+	var releaseOnce sync.Once
+	return dc, func() {
+		releaseOnce.Do(func() {
+			if f.poolSlots != nil {
+				<-f.poolSlots
+				f.releasedPool.Add(1)
+			}
+		})
+	}
+}
+
+func (f *fakeValkeyClient) dropChannel(ch string, dropErr error) {
+	f.subMu.Lock()
+	targets := append([]*fakeDedicatedValkeyClient(nil), f.subs[ch]...)
+	delete(f.subs, ch)
+	f.subMu.Unlock()
+	for _, dc := range targets {
+		dc.mu.Lock()
+		if dc.hookDone != nil {
+			if dropErr != nil {
+				dc.hookDone <- dropErr
+			}
+			close(dc.hookDone)
+			dc.hookDone = nil
+		}
+		dc.mu.Unlock()
+	}
 }
 
 type fakeDedicatedValkeyClient struct {
@@ -93,6 +126,11 @@ func (d *fakeDedicatedValkeyClient) Do(_ context.Context, cmd vk.Completed) vk.V
 	case "SUBSCRIBE":
 		if d.parent.onSubscribe != nil {
 			d.parent.onSubscribe()
+		}
+		if d.parent.subErrFn != nil {
+			if err := d.parent.subErrFn(); err != nil {
+				return mock.ErrorResult(err)
+			}
 		}
 		if d.parent.subErr != nil {
 			return mock.ErrorResult(d.parent.subErr)
@@ -485,5 +523,122 @@ var _ = Describe("Valkey L2Store Driver", func() {
 
 		Expect(store.Close()).NotTo(HaveOccurred())
 		Expect(store2.Close()).NotTo(HaveOccurred())
+	})
+
+	It("bounds Dedicate acquisition under pool exhaustion, auto-reconnects dropped pipes, and supports closing from handler", func() {
+		ctx := context.Background()
+
+		// 1. Bounded Dedicate() with BlockingPoolSize: 1 — second Subscribe times out cleanly & late slot is released!
+		poolFake := newFakeValkeyClient()
+		poolFake.poolSlots = make(chan struct{}, 1)
+		poolStore := NewStoreWithClient("pool1", poolFake)
+		poolPS := poolStore.PubSub().(*valkeyPubSub)
+		poolPS.subscribeTimeout = 30 * time.Millisecond
+
+		// Already-canceled context fails immediately before calling Dedicate
+		preCanceled, cancelPre := context.WithCancel(ctx)
+		cancelPre()
+		_, err := poolPS.Subscribe(preCanceled, "t0", func(_ context.Context, _ *messaging.Message) Error { return nil })
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingSubscribeErrorName))
+
+		sub1, err := poolPS.Subscribe(ctx, "t1", func(_ context.Context, _ *messaging.Message) Error { return nil })
+		Expect(err).NotTo(HaveOccurred())
+
+		// Second topic blocks on Dedicate (pool cap 1) and times out cleanly via bounded subscribeTimeout
+		_, err = poolPS.Subscribe(context.Background(), "t2", func(_ context.Context, _ *messaging.Message) Error { return nil })
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingSubscribeErrorName))
+
+		// Closing sub1 frees the slot; background cleanup drains and releases the late Dedicate() too!
+		Expect(sub1.Close()).NotTo(HaveOccurred())
+		Eventually(poolFake.releasedPool.Load, time.Second).Should(Equal(int32(2)))
+		Expect(poolStore.Close()).NotTo(HaveOccurred())
+
+		// 2. Dropped dedicated connection triggers automatic resubscribe with backoff
+		reconnFake := newFakeValkeyClient()
+		reconnStore := NewStoreWithClient("reconn", reconnFake)
+		reconnPS := reconnStore.PubSub().(*valkeyPubSub)
+		reconnPS.reconnectBase = 5 * time.Millisecond
+		reconnPS.reconnectMax = 10 * time.Millisecond
+
+		got := make(chan string, 4)
+		reconnSub, err := reconnPS.Subscribe(ctx, "reconn:ch", func(_ context.Context, m *messaging.Message) Error {
+			got <- string(m.Payload)
+			return nil
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(reconnPS.Publish(ctx, "reconn:ch", messaging.NewMessage("", []byte("before")))).NotTo(HaveOccurred())
+		Eventually(got, time.Second).Should(Receive(Equal("before")))
+
+		// Fail the first reconnect attempt, succeed on the second!
+		var reconnAttempts atomic.Int32
+		reconnFake.subErrFn = func() error {
+			if reconnAttempts.Add(1) == 1 {
+				return errors.New("temporary down")
+			}
+			return nil
+		}
+		reconnFake.dropChannel("reconn:ch", errors.New("pipe reset"))
+		Eventually(reconnAttempts.Load, time.Second).Should(BeNumerically(">=", int32(2)))
+
+		Eventually(func() error {
+			return reconnPS.Publish(ctx, "reconn:ch", messaging.NewMessage("", []byte("after")))
+		}, time.Second, 10*time.Millisecond).Should(Succeed())
+		Eventually(got, time.Second).Should(Receive(Equal("after")))
+
+		// Drop pipe again while reconnect keeps failing, then Close() aborts backoff cleanly
+		reconnFake.subErrFn = func() error { return errors.New("still down") }
+		reconnFake.dropChannel("reconn:ch", errors.New("pipe reset 2"))
+		time.Sleep(15 * time.Millisecond)
+		Expect(reconnSub.Close()).NotTo(HaveOccurred())
+		Eventually(reconnSub.(*valkeySubscription).done, time.Second).Should(BeClosed())
+
+		// Close racing with successful reconnect (installCurrent returns false -> tears down dc)
+		raceFake := newFakeValkeyClient()
+		raceStore := NewStoreWithClient("race", raceFake)
+		racePS := raceStore.PubSub().(*valkeyPubSub)
+		racePS.reconnectBase = 5 * time.Millisecond
+		racePS.reconnectMax = 10 * time.Millisecond
+
+		var raceSub messaging.Subscription
+		raceSub, err = racePS.Subscribe(ctx, "race:ch", func(_ context.Context, _ *messaging.Message) Error { return nil })
+		Expect(err).NotTo(HaveOccurred())
+		raceFake.onSubscribe = func() {
+			Expect(raceSub.Close()).NotTo(HaveOccurred())
+		}
+		raceFake.dropChannel("race:ch", errors.New("drop for race"))
+		Eventually(raceSub.(*valkeySubscription).done, time.Second).Should(BeClosed())
+		Expect(raceStore.Close()).NotTo(HaveOccurred())
+
+		// 3. Closing subscription from inside OnMessage does not deadlock, and post-close OnMessage is ignored
+		selfFake := newFakeValkeyClient()
+		selfStore := NewStoreWithClient("self", selfFake)
+		selfPS := selfStore.PubSub()
+		handlerDone := make(chan struct{})
+		var selfSub messaging.Subscription
+		var capturedHook func(vk.PubSubMessage)
+		selfSub, err = selfPS.Subscribe(ctx, "self:ch", func(_ context.Context, _ *messaging.Message) Error {
+			Expect(selfSub.Close()).NotTo(HaveOccurred())
+			close(handlerDone)
+			return nil
+		})
+		Expect(err).NotTo(HaveOccurred())
+		selfFake.subMu.Lock()
+		dcRef := selfFake.subs["self:ch"][0]
+		selfFake.subMu.Unlock()
+		dcRef.mu.Lock()
+		capturedHook = dcRef.hooks.OnMessage
+		dcRef.mu.Unlock()
+
+		Expect(selfPS.Publish(ctx, "self:ch", messaging.NewMessage("", []byte("boom")))).NotTo(HaveOccurred())
+		Eventually(handlerDone, time.Second).Should(BeClosed())
+		Eventually(selfSub.(*valkeySubscription).done, time.Second).Should(BeClosed())
+		// Late OnMessage invocation after Close is safely ignored
+		capturedHook(vk.PubSubMessage{Channel: "self:ch", Message: "late"})
+
+		Expect(reconnStore.Close()).NotTo(HaveOccurred())
+		Expect(selfStore.Close()).NotTo(HaveOccurred())
 	})
 })

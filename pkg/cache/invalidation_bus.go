@@ -4,12 +4,15 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	. "github.com/BeamFoundry/rays-cache/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 	"github.com/BeamFoundry/rays/pkg/messaging"
 )
+
+const defaultBusSubscribeTimeout = 5 * time.Second
 
 // MessagingBusOption configures a [MessagingInvalidationBus].
 type MessagingBusOption func(*MessagingInvalidationBus)
@@ -37,6 +40,26 @@ func WithBusLogger(logger Logging) MessagingBusOption {
 	}
 }
 
+// WithBusSubscribeTimeout bounds how long [MessagingInvalidationBus.Subscribe] waits for
+// the underlying [messaging.PubSub] to confirm subscription setup (default 5s).
+func WithBusSubscribeTimeout(d time.Duration) MessagingBusOption {
+	return func(b *MessagingInvalidationBus) {
+		if d > 0 {
+			b.subscribeTimeout = d
+		}
+	}
+}
+
+// WithBusContext attaches a lifecycle parent context whose cancellation aborts any
+// in-flight [MessagingInvalidationBus.Subscribe] attempt (e.g. on manager shutdown).
+func WithBusContext(ctx context.Context) MessagingBusOption {
+	return func(b *MessagingInvalidationBus) {
+		if ctx != nil {
+			b.baseCtx = ctx
+		}
+	}
+}
+
 // MessagingInvalidationBus implements [InvalidationBus] on top of any Rays [messaging.PubSub]
 // (including Rays [messaging.MessagingProvider] brokers and L2-native Pub/Sub implementations
 // such as Redis, Valkey, or Olric).
@@ -44,14 +67,16 @@ func WithBusLogger(logger Logging) MessagingBusOption {
 // Calling [MessagingInvalidationBus.Close] closes all subscriptions opened through this bus
 // without closing the underlying borrowed [messaging.PubSub].
 type MessagingInvalidationBus struct {
-	pubsub     messaging.PubSub
-	marshaler  messaging.Marshaler
-	logger     Logging
-	topic      string
-	instanceID string
-	subs       []messaging.Subscription
-	mu         sync.RWMutex
-	closed     bool
+	pubsub           messaging.PubSub
+	marshaler        messaging.Marshaler
+	logger           Logging
+	baseCtx          context.Context //nolint:containedctx // Lifecycle parent context for canceling in-flight Subscribe during shutdown
+	topic            string
+	instanceID       string
+	subs             []messaging.Subscription
+	subscribeTimeout time.Duration
+	mu               sync.RWMutex
+	closed           bool
 }
 
 var _ InvalidationBus = (*MessagingInvalidationBus)(nil)
@@ -70,9 +95,11 @@ func NewMessagingInvalidationBus(
 		return nil, NewCacheError(CacheConfigErrorName, "invalidation topic cannot be empty")
 	}
 	bus := &MessagingInvalidationBus{
-		pubsub:    pubsub,
-		marshaler: messaging.DefaultMarshaler(),
-		topic:     trimmedTopic,
+		pubsub:           pubsub,
+		marshaler:        messaging.DefaultMarshaler(),
+		baseCtx:          context.Background(),
+		topic:            trimmedTopic,
+		subscribeTimeout: defaultBusSubscribeTimeout,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -106,7 +133,8 @@ func (b *MessagingInvalidationBus) Publish(ctx context.Context, event *Invalidat
 	return messaging.PublishTyped(ctx, b.pubsub, b.marshaler, b.topic, event)
 }
 
-// Subscribe registers handler on the configured topic using [messaging.WithBroadcast] delivery.
+// Subscribe registers handler on the configured topic using [messaging.WithBroadcast] delivery
+// and a bounded subscription setup context.
 func (b *MessagingInvalidationBus) Subscribe(handler func(context.Context, *InvalidationEvent) Error) Error {
 	if handler == nil {
 		return NewCacheError(CacheConfigErrorName, "invalidation handler cannot be nil")
@@ -137,7 +165,10 @@ func (b *MessagingInvalidationBus) Subscribe(handler func(context.Context, *Inva
 		return handler(ctx, &ev)
 	}
 
-	sub, err := b.pubsub.Subscribe(context.Background(), b.topic, msgHandler, subOpts...)
+	subCtx, cancel := context.WithTimeout(b.baseCtx, b.subscribeTimeout)
+	defer cancel()
+
+	sub, err := b.pubsub.Subscribe(subCtx, b.topic, msgHandler, subOpts...)
 	if err != nil {
 		return err
 	}

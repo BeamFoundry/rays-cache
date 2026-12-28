@@ -12,24 +12,106 @@ import (
 	"github.com/BeamFoundry/rays/pkg/messaging"
 )
 
+const (
+	defaultValkeySubscribeTimeout = 5 * time.Second
+	defaultValkeyReconnectBase    = 50 * time.Millisecond
+	defaultValkeyReconnectMax     = 2 * time.Second
+	valkeyUnsubscribeTimeout      = 2 * time.Second
+)
+
 // valkeyPubSub implements [messaging.PubSub] using Valkey native PUBLISH / SUBSCRIBE
 // on top of the L2 [Store]'s underlying valkey-go client.
 type valkeyPubSub struct {
-	client vk.Client
-	subs   map[*valkeySubscription]struct{}
-	name   string
-	mu     sync.Mutex
-	closed bool
+	client           vk.Client
+	subs             map[*valkeySubscription]struct{}
+	name             string
+	subscribeTimeout time.Duration
+	reconnectBase    time.Duration
+	reconnectMax     time.Duration
+	mu               sync.Mutex
+	closed           bool
 }
 
 var _ messaging.PubSub = (*valkeyPubSub)(nil)
 
 func newValkeyPubSub(name string, client vk.Client) *valkeyPubSub {
 	return &valkeyPubSub{
-		name:   name,
-		client: client,
-		subs:   make(map[*valkeySubscription]struct{}),
+		name:             name,
+		client:           client,
+		subs:             make(map[*valkeySubscription]struct{}),
+		subscribeTimeout: defaultValkeySubscribeTimeout,
+		reconnectBase:    defaultValkeyReconnectBase,
+		reconnectMax:     defaultValkeyReconnectMax,
 	}
+}
+
+type dedicatedBinding struct {
+	dc       vk.DedicatedClient
+	release  func()
+	hookDone <-chan error
+}
+
+// acquireDedicated bounds valkey-go's context-unaware Client.Dedicate() call against ctx.
+// If ctx expires before Dedicate() returns, the eventual dedicated connection is immediately
+// released in the background so no pool slot is leaked.
+func (p *valkeyPubSub) acquireDedicated(ctx context.Context, topic string) (dedicatedBinding, Error) {
+	if err := ctx.Err(); err != nil {
+		return dedicatedBinding{}, messaging.NewMessagingWrappedError(messaging.MessagingSubscribeErrorName, err, "store", p.name, "topic", topic)
+	}
+	ch := make(chan dedicatedBinding, 1)
+	go func() {
+		client, cancel := p.client.Dedicate()
+		ch <- dedicatedBinding{dc: client, release: cancel}
+	}()
+	select {
+	case res := <-ch:
+		return res, nil
+	case <-ctx.Done():
+		go func() {
+			res := <-ch
+			res.release()
+		}()
+		return dedicatedBinding{}, messaging.NewMessagingWrappedError(messaging.MessagingSubscribeErrorName, ctx.Err(), "store", p.name, "topic", topic)
+	}
+}
+
+func (p *valkeyPubSub) bindDedicated(ctx context.Context, sub *valkeySubscription) (dedicatedBinding, Error) {
+	binding, err := p.acquireDedicated(ctx, sub.topic)
+	if err != nil {
+		return dedicatedBinding{}, err
+	}
+
+	binding.hookDone = binding.dc.SetPubSubHooks(vk.PubSubHooks{
+		OnMessage: func(raw vk.PubSubMessage) {
+			if sub.ctx.Err() != nil {
+				return
+			}
+			m := messaging.NewMessage("", []byte(raw.Message))
+			m.SetContext(sub.ctx)
+			// Native Valkey Pub/Sub is at-most-once broadcast; handler errors cannot be nacked on the wire.
+			//nolint:errcheck // Fire-and-forget Valkey Pub/Sub delivery
+			_ = sub.handler(sub.ctx, m)
+		},
+	})
+
+	if subErr := binding.dc.Do(ctx, binding.dc.B().Subscribe().Channel(sub.topic).Build()).Error(); subErr != nil {
+		releaseDedicated(binding.dc, binding.release)
+		return dedicatedBinding{}, messaging.NewMessagingWrappedError(messaging.MessagingSubscribeErrorName, subErr, "store", p.name, "topic", sub.topic)
+	}
+	return binding, nil
+}
+
+func releaseDedicated(dc vk.DedicatedClient, release func()) {
+	dc.SetPubSubHooks(vk.PubSubHooks{})
+	release()
+}
+
+func unsubscribeAndRelease(dc vk.DedicatedClient, release func(), topic string) {
+	unsubCtx, unsubCancel := context.WithTimeout(context.Background(), valkeyUnsubscribeTimeout)
+	//nolint:errcheck // Best-effort UNSUBSCRIBE during subscription teardown
+	_ = dc.Do(unsubCtx, dc.B().Unsubscribe().Channel(topic).Build()).Error()
+	unsubCancel()
+	releaseDedicated(dc, release)
 }
 
 //nolint:contextcheck // Fallback to background context when caller passes nil
@@ -138,51 +220,44 @@ func (p *valkeyPubSub) Subscribe(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ackCtx := ctx
+	var ackCancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		ackCtx, ackCancel = context.WithTimeout(ctx, p.subscribeTimeout)
+		defer ackCancel()
+	}
 
-	dc, release := p.client.Dedicate()
 	subCtx, subCancel := context.WithCancel(context.Background())
-
-	hookDone := dc.SetPubSubHooks(vk.PubSubHooks{
-		OnMessage: func(raw vk.PubSubMessage) {
-			m := messaging.NewMessage("", []byte(raw.Message))
-			m.SetContext(subCtx)
-			// Native Valkey Pub/Sub is at-most-once broadcast; handler errors cannot be nacked on the wire.
-			//nolint:errcheck // Fire-and-forget Valkey Pub/Sub delivery
-			_ = handler(subCtx, m)
-		},
-	})
-
-	// Wait for the server's SUBSCRIBE confirmation before returning so immediate publishes are not missed.
-	if err := dc.Do(ctx, dc.B().Subscribe().Channel(topic).Build()).Error(); err != nil {
-		subCancel()
-		dc.SetPubSubHooks(vk.PubSubHooks{})
-		release()
-		if hookDone != nil {
-			for range hookDone {
-			}
-		}
-		return nil, messaging.NewMessagingWrappedError(messaging.MessagingSubscribeErrorName, err, "store", p.name, "topic", topic)
-	}
-
 	sub := &valkeySubscription{
-		parent:   p,
-		dc:       dc,
-		release:  release,
-		cancel:   subCancel,
-		hookDone: hookDone,
-		topic:    topic,
+		parent:  p,
+		handler: handler,
+		ctx:     subCtx,
+		cancel:  subCancel,
+		done:    make(chan struct{}),
+		topic:   topic,
 	}
+
+	binding, err := p.bindDedicated(ackCtx, sub)
+	if err != nil {
+		subCancel()
+		close(sub.done)
+		return nil, err
+	}
+	sub.dc = binding.dc
+	sub.release = binding.release
 
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		//nolint:errcheck // valkeySubscription.Close always returns nil
-		_ = sub.Close()
+		subCancel()
+		unsubscribeAndRelease(binding.dc, binding.release, topic)
+		close(sub.done)
 		return nil, messaging.NewMessagingError(messaging.MessagingClosedErrorName, "valkey pubsub is closed", "store", p.name)
 	}
 	p.subs[sub] = struct{}{}
 	p.mu.Unlock()
 
+	go sub.watch(binding.hookDone)
 	return sub, nil
 }
 
@@ -211,11 +286,15 @@ func (p *valkeyPubSub) Close() Error {
 
 type valkeySubscription struct {
 	parent    *valkeyPubSub
+	handler   messaging.HandlerFunc
+	ctx       context.Context //nolint:containedctx // Subscription lifetime context shared with callbacks and reconnect supervisor
 	dc        vk.DedicatedClient
 	release   func()
 	cancel    context.CancelFunc
-	hookDone  <-chan error
+	done      chan struct{}
 	topic     string
+	mu        sync.Mutex
+	closed    bool
 	closeOnce sync.Once
 }
 
@@ -223,6 +302,92 @@ func (s *valkeySubscription) Topic() string {
 	return s.topic
 }
 
+func (s *valkeySubscription) detachCurrent() (dc vk.DedicatedClient, release func()) {
+	s.mu.Lock()
+	dc = s.dc
+	release = s.release
+	s.dc = nil
+	s.release = nil
+	s.mu.Unlock()
+	return dc, release
+}
+
+func (s *valkeySubscription) closeAndDetach() (dc vk.DedicatedClient, release func()) {
+	s.mu.Lock()
+	s.closed = true
+	dc = s.dc
+	release = s.release
+	s.dc = nil
+	s.release = nil
+	s.mu.Unlock()
+	return dc, release
+}
+
+func (s *valkeySubscription) installCurrent(dc vk.DedicatedClient, release func()) bool {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	s.dc = dc
+	s.release = release
+	s.mu.Unlock()
+	return true
+}
+
+func (s *valkeySubscription) watch(hookDone <-chan error) {
+	defer close(s.done)
+	backoff := s.parent.reconnectBase
+	maxBackoff := s.parent.reconnectMax
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		//nolint:errcheck // Disconnect reason is ignored; supervisor always attempts reconnect until canceled
+		case _, ok := <-hookDone:
+			if ok {
+				for range hookDone {
+				}
+			}
+		}
+		if s.ctx.Err() != nil {
+			return
+		}
+
+		// Dedicated pipe dropped unexpectedly; release it and resubscribe with bounded backoff.
+		if dc, release := s.detachCurrent(); dc != nil {
+			releaseDedicated(dc, release)
+		}
+
+		for {
+			attemptCtx, attemptCancel := context.WithTimeout(s.ctx, s.parent.subscribeTimeout)
+			binding, err := s.parent.bindDedicated(attemptCtx, s)
+			attemptCancel()
+			if err == nil {
+				if !s.installCurrent(binding.dc, binding.release) {
+					unsubscribeAndRelease(binding.dc, binding.release, s.topic)
+					return
+				}
+				hookDone = binding.hookDone
+				backoff = s.parent.reconnectBase
+				break
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-s.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff = min(backoff*2, maxBackoff)
+		}
+	}
+}
+
+// Close stops future message delivery and releases the dedicated Valkey connection.
+// It does not block waiting for the supervisor goroutine so calling Close from inside
+// a delivery handler returns immediately without deadlocking.
 func (s *valkeySubscription) Close() Error {
 	s.closeOnce.Do(func() {
 		s.parent.mu.Lock()
@@ -230,16 +395,8 @@ func (s *valkeySubscription) Close() Error {
 		s.parent.mu.Unlock()
 
 		s.cancel()
-		// Best-effort UNSUBSCRIBE with a bounded timeout before clearing hooks and releasing the connection.
-		unsubCtx, unsubCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		//nolint:errcheck // Best-effort UNSUBSCRIBE during subscription teardown
-		_ = s.dc.Do(unsubCtx, s.dc.B().Unsubscribe().Channel(s.topic).Build()).Error()
-		unsubCancel()
-		s.dc.SetPubSubHooks(vk.PubSubHooks{})
-		s.release()
-		if s.hookDone != nil {
-			for range s.hookDone {
-			}
+		if dc, release := s.closeAndDetach(); dc != nil {
+			unsubscribeAndRelease(dc, release, s.topic)
 		}
 	})
 	return nil

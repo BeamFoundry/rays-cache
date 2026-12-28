@@ -194,15 +194,17 @@ func (h *inMemoryRedisHook) execCmd(cmd goredis.Cmder) error {
 
 type fakeRedisSubConn struct {
 	ch         chan *goredis.Message
-	onReceive  func()
+	onReceive  func(ctx context.Context) error
 	receiveErr error
 	closeErr   error
 	closeOnce  sync.Once
 }
 
-func (f *fakeRedisSubConn) Receive(_ context.Context) (any, error) {
+func (f *fakeRedisSubConn) Receive(ctx context.Context) (any, error) {
 	if f.onReceive != nil {
-		f.onReceive()
+		if err := f.onReceive(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if f.receiveErr != nil {
 		return nil, f.receiveErr
@@ -501,14 +503,45 @@ var _ = Describe("Redis L2Store Driver", func() {
 		Expect(ps.PublishBatch(ctx, "rays:inv", []*messaging.Message{messaging.NewMessage("", []byte("x"))})).To(HaveOccurred())
 		hook.pubErr = nil
 
-		// Natural channel close exits reader goroutine cleanly
+		// Natural channel close exits reader goroutine cleanly (wait for goroutine exit before Close so !ok branch is deterministic)
 		extConn := &fakeRedisSubConn{ch: make(chan *goredis.Message, 1)}
 		nextConn = extConn
 		subExt, err := ps.Subscribe(ctx, "ext-close", func(_ context.Context, _ *messaging.Message) Error { return nil })
 		Expect(err).NotTo(HaveOccurred())
 		extConn.closeCh()
+		Eventually(subExt.(*redisSubscription).done, time.Second).Should(BeClosed())
 		nextConn = nil
 		Expect(subExt.Close()).NotTo(HaveOccurred())
+
+		// Bounded SUBSCRIBE ack timeout when caller passes context.Background() without deadline
+		prevTimeout := rps.subscribeTimeout
+		rps.subscribeTimeout = 30 * time.Millisecond
+		nextConn = &fakeRedisSubConn{
+			ch: make(chan *goredis.Message),
+			onReceive: func(rctx context.Context) error {
+				<-rctx.Done()
+				return rctx.Err()
+			},
+		}
+		_, err = ps.Subscribe(context.Background(), "stalled-ack", func(_ context.Context, _ *messaging.Message) Error { return nil })
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingSubscribeErrorName))
+		rps.subscribeTimeout = prevTimeout
+
+		// Closing a subscription from inside its own delivery handler must NOT deadlock!
+		handlerDone := make(chan struct{})
+		var selfSub messaging.Subscription
+		selfCh := make(chan *goredis.Message, 2)
+		nextConn = &fakeRedisSubConn{ch: selfCh}
+		selfSub, err = ps.Subscribe(ctx, "self-close", func(_ context.Context, _ *messaging.Message) Error {
+			Expect(selfSub.Close()).NotTo(HaveOccurred())
+			close(handlerDone)
+			return nil
+		})
+		Expect(err).NotTo(HaveOccurred())
+		selfCh <- &goredis.Message{Channel: "self-close", Payload: "trigger"}
+		Eventually(handlerDone, time.Second).Should(BeClosed())
+		Eventually(selfSub.(*redisSubscription).done, time.Second).Should(BeClosed())
 
 		// Subscription close error propagation via PubSub.Close
 		closeErrConn := &fakeRedisSubConn{ch: make(chan *goredis.Message), closeErr: errors.New("conn close fail")}
@@ -537,8 +570,9 @@ var _ = Describe("Redis L2Store Driver", func() {
 		ps2.subscribeFn = func(_ context.Context, _ string) redisSubscriptionConn {
 			return &fakeRedisSubConn{
 				ch: make(chan *goredis.Message),
-				onReceive: func() {
+				onReceive: func(_ context.Context) error {
 					Expect(ps2.Close()).NotTo(HaveOccurred())
+					return nil
 				},
 			}
 		}

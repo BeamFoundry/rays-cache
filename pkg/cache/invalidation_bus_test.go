@@ -2,6 +2,7 @@ package cache_test
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -66,7 +67,7 @@ func (s *closeErrSub) Close() Error {
 
 type hookablePubSub struct {
 	messaging.PubSub
-	onSubscribe func()
+	onSubscribe func(ctx context.Context)
 	subErr      Error
 	subCloseErr Error
 }
@@ -78,7 +79,7 @@ func (h *hookablePubSub) Subscribe(
 	opts ...messaging.SubscribeOption,
 ) (messaging.Subscription, Error) {
 	if h.onSubscribe != nil {
-		h.onSubscribe()
+		h.onSubscribe(ctx)
 	}
 	if h.subErr != nil {
 		return nil, h.subErr
@@ -91,6 +92,11 @@ func (h *hookablePubSub) Subscribe(
 		sub = &closeErrSub{Subscription: sub, closeErr: h.subCloseErr}
 	}
 	return sub, nil
+}
+
+type nonComparablePubSub struct {
+	messaging.PubSub
+	uncomparable []int //nolint:unused // Intentionally makes struct non-comparable for map-key guard test
 }
 
 var _ = Describe("MessagingInvalidationBus & Per-Cache Bus Resolution", func() {
@@ -117,6 +123,8 @@ var _ = Describe("MessagingInvalidationBus & Per-Cache Bus Resolution", func() {
 			cache.WithBusInstanceID("node-a"),
 			cache.WithBusMarshaler(messaging.DefaultMarshaler()),
 			cache.WithBusLogger(logger),
+			cache.WithBusSubscribeTimeout(2*time.Second),
+			cache.WithBusContext(ctx),
 		)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(bus.Topic()).To(Equal("rays:cache:invalidation"))
@@ -186,7 +194,7 @@ var _ = Describe("MessagingInvalidationBus & Per-Cache Bus Resolution", func() {
 		var concBus *cache.MessagingInvalidationBus
 		concPS := &hookablePubSub{
 			PubSub: ps,
-			onSubscribe: func() {
+			onSubscribe: func(_ context.Context) {
 				Expect(concBus.Close()).NotTo(HaveOccurred())
 			},
 		}
@@ -423,6 +431,306 @@ var _ = Describe("MessagingInvalidationBus & Per-Cache Bus Resolution", func() {
 		customCloseBus.SetCloseError(NewCacheError(CacheErrorName, "custom bus close err"))
 		mClose2 := cache.NewCacheManager(&cache.ManagerConfig{}, nil, nil, OptionalOf[InvalidationBus](customCloseBus), clk, logger)
 		Expect(mClose2.Close()).To(HaveOccurred())
+	})
+
+	It("enforces route-scoped remote dispatch, NONE exclusion, transport-identity keying, WithKeyPrefix(\"\"), and non-blocking Subscribe", func() {
+		ctx := context.Background()
+		clk := cachetesting.NewFakeClock(time.Time{})
+		logger := raystesting.GetContainer().Logger()
+
+		// 1. Route-scoped remote invalidation + NONE exclusion
+		psA := messaging.NewFakePubSub()
+		psB := messaging.NewFakePubSub()
+		defer func() {
+			Expect(psA.Close()).NotTo(HaveOccurred())
+			Expect(psB.Close()).NotTo(HaveOccurred())
+		}()
+		mp := &fakeMessagingProvider{
+			brokers: map[string]messaging.PubSub{
+				"brokerA": psA,
+				"brokerB": psB,
+			},
+		}
+
+		cfgA := DefaultCacheConfig()
+		cfgA.JanitorInterval = 0
+		cfgA.Invalidation.Mode = InvalidationModes.MESSAGING
+		cfgA.Invalidation.Broker = "brokerA"
+		cfgA.Invalidation.Topic = "topic:a"
+
+		cfgB := DefaultCacheConfig()
+		cfgB.JanitorInterval = 0
+		cfgB.Invalidation.Mode = InvalidationModes.MESSAGING
+		cfgB.Invalidation.Broker = "brokerB"
+		cfgB.Invalidation.Topic = "topic:b"
+
+		cfgNone := DefaultCacheConfig()
+		cfgNone.JanitorInterval = 0
+		cfgNone.Invalidation.Mode = InvalidationModes.NONE
+
+		mgr := cache.NewCacheManager(
+			&cache.ManagerConfig{
+				InstanceID: "node-1",
+				NamedConfigs: map[string]CacheConfig{
+					"cacheA":    cfgA,
+					"cacheB":    cfgB,
+					"cacheNone": cfgNone,
+				},
+			},
+			nil,
+			nil,
+			OptionalEmpty[InvalidationBus](),
+			clk,
+			logger,
+			cache.WithMessagingProvider(mp),
+		)
+		defer func() { Expect(mgr.Close()).NotTo(HaveOccurred()) }()
+
+		cA, err := cache.GetCache[string, string](mgr, "cacheA")
+		Expect(err).NotTo(HaveOccurred())
+		cB, err := cache.GetCache[string, string](mgr, "cacheB")
+		Expect(err).NotTo(HaveOccurred())
+		cNone, err := cache.GetCache[string, string](mgr, "cacheNone")
+		Expect(err).NotTo(HaveOccurred())
+		// Register a non-invalidationBusAware stub cache to verify bus-scoped dispatch skips it
+		Expect(mgr.Register(&stubUntypedCache{name: "stub-unaware", remErr: NewCacheError(CacheErrorName, "should not be called")})).NotTo(HaveOccurred())
+
+		Expect(cA.Set(ctx, "k", "va")).NotTo(HaveOccurred())
+		Expect(cB.Set(ctx, "k", "vb")).NotTo(HaveOccurred())
+		Expect(cNone.Set(ctx, "k", "vn")).NotTo(HaveOccurred())
+
+		// Broadcast CLEAR (empty CacheName) on topic:a must clear ONLY cacheA — NOT cacheB, cacheNone, or stub-unaware!
+		Expect(messaging.PublishTyped(ctx, psA, messaging.DefaultMarshaler(), "topic:a", &InvalidationEvent{
+			InstanceID: "peer",
+			Action:     InvalidationActions.CLEAR,
+			Reason:     InvalidationReasons.CLEAR,
+		})).NotTo(HaveOccurred())
+
+		Expect(cA.Get(ctx, "k")).To(Equal(OptionalEmpty[string]()))
+		Expect(cB.Get(ctx, "k")).To(Equal(OptionalOf("vb")))
+		Expect(cNone.Get(ctx, "k")).To(Equal(OptionalOf("vn")))
+
+		// Targeted event on topic:a naming cacheB or cacheNone is ignored by route scoping
+		Expect(messaging.PublishTyped(ctx, psA, messaging.DefaultMarshaler(), "topic:a", &InvalidationEvent{
+			InstanceID: "peer",
+			CacheName:  "cacheB",
+			Action:     InvalidationActions.CLEAR,
+			Reason:     InvalidationReasons.CLEAR,
+		})).NotTo(HaveOccurred())
+		Expect(cB.Get(ctx, "k")).To(Equal(OptionalOf("vb")))
+
+		// Direct ApplyRemoteInvalidation on a NONE-mode cache is also ignored by TieredCache defense-in-depth
+		Expect(mgr.ApplyRemoteInvalidation(ctx, &InvalidationEvent{
+			InstanceID: "peer",
+			CacheName:  "cacheNone",
+			Action:     InvalidationActions.CLEAR,
+			Reason:     InvalidationReasons.CLEAR,
+		})).NotTo(HaveOccurred())
+		Expect(cNone.Get(ctx, "k")).To(Equal(OptionalOf("vn")))
+
+		// Custom InvalidationBus Beam subscribed via SubscribeInvalidation delivers only to caches bound to it (not NONE caches)
+		customFanOut := cachetesting.NewRecordingInvalidationBus(true)
+		customMgr := cache.NewCacheManager(
+			&cache.ManagerConfig{
+				InstanceID:   "custom-node",
+				NamedConfigs: map[string]CacheConfig{"localOnly": cfgNone},
+			},
+			nil,
+			nil,
+			OptionalOf[InvalidationBus](customFanOut),
+			clk,
+			logger,
+		)
+		defer func() { Expect(customMgr.Close()).NotTo(HaveOccurred()) }()
+		Expect(customMgr.SubscribeInvalidation()).NotTo(HaveOccurred())
+		cCustom, err := cache.GetCache[string, string](customMgr, "customCache")
+		Expect(err).NotTo(HaveOccurred())
+		cLocalOnly, err := cache.GetCache[string, string](customMgr, "localOnly")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cCustom.Set(ctx, "k", "vc")).NotTo(HaveOccurred())
+		Expect(cLocalOnly.Set(ctx, "k", "vl")).NotTo(HaveOccurred())
+		Expect(customFanOut.Publish(ctx, &InvalidationEvent{
+			InstanceID: "other-peer",
+			Action:     InvalidationActions.CLEAR,
+			Reason:     InvalidationReasons.CLEAR,
+		})).NotTo(HaveOccurred())
+		Expect(cCustom.Get(ctx, "k")).To(Equal(OptionalEmpty[string]()))
+		Expect(cLocalOnly.Get(ctx, "k")).To(Equal(OptionalOf("vl")))
+
+		// 2. Transport-identity bus keying: two distinct native stores with the SAME Name() get distinct buses!
+		psStore1 := messaging.NewFakePubSub()
+		psStore2 := messaging.NewFakePubSub()
+		defer func() {
+			Expect(psStore1.Close()).NotTo(HaveOccurred())
+			Expect(psStore2.Close()).NotTo(HaveOccurred())
+		}()
+		l2Store1 := &fakeNativeL2Store{FakeL2Store: cachetesting.NewFakeL2Store("redis:primary", clk), ps: psStore1}
+		l2Store2 := &fakeNativeL2Store{FakeL2Store: cachetesting.NewFakeL2Store("redis:primary", clk), ps: psStore2}
+
+		mgrID1 := cache.NewCacheManager(&cache.ManagerConfig{InstanceID: "id-1"}, nil, nil, OptionalEmpty[InvalidationBus](), clk, logger)
+		mgrID2 := cache.NewCacheManager(&cache.ManagerConfig{InstanceID: "id-2"}, nil, nil, OptionalEmpty[InvalidationBus](), clk, logger)
+		defer func() {
+			Expect(mgrID1.Close()).NotTo(HaveOccurred())
+			Expect(mgrID2.Close()).NotTo(HaveOccurred())
+		}()
+
+		c1A, err := cache.GetCache[string, string](mgrID1, "s1", WithL2Store[string, string](l2Store1))
+		Expect(err).NotTo(HaveOccurred())
+		c2A, err := cache.GetCache[string, string](mgrID1, "s2", WithL2Store[string, string](l2Store2))
+		Expect(err).NotTo(HaveOccurred())
+		c2B, err := cache.GetCache[string, string](mgrID2, "s2", WithL2Store[string, string](l2Store2))
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(c1A.Set(ctx, "x", "1")).NotTo(HaveOccurred())
+		Expect(c2A.Set(ctx, "x", "old")).NotTo(HaveOccurred())
+		Expect(c2B.Get(ctx, "x")).To(Equal(OptionalOf("old")))
+		// Updating c2A publishes via psStore2 (NOT psStore1), invalidating c2B!
+		Expect(c2A.Set(ctx, "x", "new")).NotTo(HaveOccurred())
+		Expect(c2B.Get(ctx, "x")).To(Equal(OptionalOf("new")))
+
+		// Non-comparable messaging.PubSub struct value works without panicking on map lookup
+		nonCompStore := &fakeNativeL2Store{
+			FakeL2Store: cachetesting.NewFakeL2Store("noncomp:primary", clk),
+			ps:          nonComparablePubSub{PubSub: psStore1},
+		}
+		_, err = cache.GetCache[string, string](mgrID1, "noncomp-cache", WithL2Store[string, string](nonCompStore))
+		Expect(err).NotTo(HaveOccurred())
+
+		// 3. Explicit WithKeyPrefix("") normalizes to defaultKeyPrefix ("rays:cache") for both cache and invalidation topic
+		psPfx := messaging.NewFakePubSub()
+		defer func() { Expect(psPfx.Close()).NotTo(HaveOccurred()) }()
+		mpPfx := &fakeMessagingProvider{brokers: map[string]messaging.PubSub{"default": psPfx}}
+		sharedL2Pfx := cachetesting.NewFakeL2Store("shared:pfx", clk)
+		mgrPfxA := cache.NewCacheManager(&cache.ManagerConfig{InstanceID: "p-a", KeyPrefix: "pfxA"}, nil, nil, OptionalEmpty[InvalidationBus](), clk, logger, cache.WithMessagingProvider(mpPfx))
+		mgrPfxB := cache.NewCacheManager(&cache.ManagerConfig{InstanceID: "p-b", KeyPrefix: "pfxB"}, nil, nil, OptionalEmpty[InvalidationBus](), clk, logger, cache.WithMessagingProvider(mpPfx))
+		defer func() {
+			Expect(mgrPfxA.Close()).NotTo(HaveOccurred())
+			Expect(mgrPfxB.Close()).NotTo(HaveOccurred())
+		}()
+		cPfxA, err := cache.GetCache[string, string](mgrPfxA, "shared", WithL2Store[string, string](sharedL2Pfx), WithKeyPrefix[string, string](""))
+		Expect(err).NotTo(HaveOccurred())
+		cPfxB, err := cache.GetCache[string, string](mgrPfxB, "shared", WithL2Store[string, string](sharedL2Pfx), WithKeyPrefix[string, string](""))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cPfxA.Set(ctx, "k", "old")).NotTo(HaveOccurred())
+		Expect(cPfxB.Get(ctx, "k")).To(Equal(OptionalOf("old")))
+		Expect(cPfxA.Set(ctx, "k", "new")).NotTo(HaveOccurred())
+		Expect(cPfxB.Get(ctx, "k")).To(Equal(OptionalOf("new")))
+
+		// 4. Concurrent ResolveInvalidationBus coalescing (success, FAIL_OPEN/FAIL_CLOSED error, and concurrent Close)
+		subEntered := make(chan struct{})
+		subRelease := make(chan struct{})
+		var subCalls atomic.Int32
+		gatePS := &hookablePubSub{
+			PubSub: psPfx,
+			onSubscribe: func(_ context.Context) {
+				if subCalls.Add(1) == 1 {
+					close(subEntered)
+					<-subRelease
+				}
+			},
+		}
+		gateMP := &fakeMessagingProvider{brokers: map[string]messaging.PubSub{"default": gatePS}}
+		gateMgr := cache.NewCacheManager(&cache.ManagerConfig{}, nil, nil, OptionalEmpty[InvalidationBus](), clk, logger, cache.WithMessagingProvider(gateMP))
+		defer func() { Expect(gateMgr.Close()).NotTo(HaveOccurred()) }()
+
+		var wg sync.WaitGroup
+		var b1, b2 Optional[InvalidationBus]
+		var e1, e2 Error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			b1, e1 = gateMgr.ResolveInvalidationBus(nil, "coal", OptionalEmpty[L2Store]())
+		}()
+		Eventually(subEntered, time.Second).Should(BeClosed())
+		go func() {
+			defer wg.Done()
+			b2, e2 = gateMgr.ResolveInvalidationBus(nil, "coal", OptionalEmpty[L2Store]())
+		}()
+		time.Sleep(15 * time.Millisecond)
+		close(subRelease)
+		wg.Wait()
+		Expect(e1).NotTo(HaveOccurred())
+		Expect(e2).NotTo(HaveOccurred())
+		Expect(b1.OrElse(nil)).To(BeIdenticalTo(b2.OrElse(nil)))
+		Expect(subCalls.Load()).To(Equal(int32(1)))
+
+		// Coalesced Subscribe failure respects waiter's FailMode (FAIL_OPEN -> empty, FAIL_CLOSED -> error)
+		failEntered := make(chan struct{})
+		failRelease := make(chan struct{})
+		failGatePS := &hookablePubSub{
+			PubSub: psPfx,
+			subErr: NewCacheError(CacheErrorName, "sub err"),
+			onSubscribe: func(_ context.Context) {
+				close(failEntered)
+				<-failRelease
+			},
+		}
+		failGateMP := &fakeMessagingProvider{brokers: map[string]messaging.PubSub{"default": failGatePS}}
+		failGateMgr := cache.NewCacheManager(&cache.ManagerConfig{}, nil, nil, OptionalEmpty[InvalidationBus](), clk, logger, cache.WithMessagingProvider(failGateMP))
+		defer func() { Expect(failGateMgr.Close()).NotTo(HaveOccurred()) }()
+
+		openCfg := DefaultCacheConfig()
+		openCfg.FailMode = FailModes.FAIL_OPEN
+		closedCfg := DefaultCacheConfig()
+		closedCfg.FailMode = FailModes.FAIL_CLOSED
+
+		var wOpenOpt Optional[InvalidationBus]
+		var wOpenErr, wClosedErr Error
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_, leaderOpenErr := failGateMgr.ResolveInvalidationBus(&openCfg, "failcoal", OptionalEmpty[L2Store]())
+			Expect(leaderOpenErr).NotTo(HaveOccurred())
+		}()
+		Eventually(failEntered, time.Second).Should(BeClosed())
+		go func() {
+			defer wg.Done()
+			wOpenOpt, wOpenErr = failGateMgr.ResolveInvalidationBus(&openCfg, "failcoal", OptionalEmpty[L2Store]())
+		}()
+		go func() {
+			defer wg.Done()
+			_, wClosedErr = failGateMgr.ResolveInvalidationBus(&closedCfg, "failcoal", OptionalEmpty[L2Store]())
+		}()
+		time.Sleep(15 * time.Millisecond)
+		close(failRelease)
+		wg.Wait()
+		Expect(wOpenErr).NotTo(HaveOccurred())
+		Expect(wOpenOpt.IsEmpty()).To(BeTrue())
+		Expect(wClosedErr).To(HaveOccurred())
+
+		// Concurrent manager Close does NOT deadlock while Subscribe is blocked, and aborts waiters + late finisher!
+		closeEntered := make(chan struct{})
+		closeRelease := make(chan struct{})
+		closeGatePS := &hookablePubSub{
+			PubSub: psPfx,
+			onSubscribe: func(_ context.Context) {
+				close(closeEntered)
+				<-closeRelease
+			},
+		}
+		closeGateMP := &fakeMessagingProvider{brokers: map[string]messaging.PubSub{"default": closeGatePS}}
+		closeGateMgr := cache.NewCacheManager(&cache.ManagerConfig{}, nil, nil, OptionalEmpty[InvalidationBus](), clk, logger, cache.WithMessagingProvider(closeGateMP))
+
+		var leaderErr, waiterErr Error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, leaderErr = closeGateMgr.ResolveInvalidationBus(&closedCfg, "closecoal", OptionalEmpty[L2Store]())
+		}()
+		Eventually(closeEntered, time.Second).Should(BeClosed())
+		go func() {
+			defer wg.Done()
+			_, waiterErr = closeGateMgr.ResolveInvalidationBus(&closedCfg, "closecoal", OptionalEmpty[L2Store]())
+		}()
+		time.Sleep(15 * time.Millisecond)
+		// Close must return promptly without waiting on closeRelease!
+		Expect(closeGateMgr.Close()).NotTo(HaveOccurred())
+		close(closeRelease)
+		wg.Wait()
+		Expect(leaderErr).To(HaveOccurred())
+		Expect(leaderErr.Name()).To(Equal(CacheClosedErrorName))
+		Expect(waiterErr).To(HaveOccurred())
+		Expect(waiterErr.Name()).To(Equal(CacheClosedErrorName))
 	})
 })
 

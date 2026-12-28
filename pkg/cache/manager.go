@@ -45,6 +45,17 @@ type ManagerConfig struct {
 	Defaults     CacheConfig
 }
 
+type managedBusKey struct {
+	transport any
+	topic     string
+}
+
+type pendingManagedBus struct {
+	bus  InvalidationBus
+	err  Error
+	done chan struct{}
+}
+
 // DefaultCacheManager is the standard [CacheManager] implementation wired by Rays autoconfig
 // or constructed directly with [NewCacheManager].
 type DefaultCacheManager struct {
@@ -53,11 +64,15 @@ type DefaultCacheManager struct {
 	messagingProvider Optional[messaging.MessagingProvider]
 	clock             Clock
 	logger            Logging
+	closeCtx          context.Context //nolint:containedctx // Lifecycle context canceled by Close to abort in-flight Subscribe calls
+	closeCancel       context.CancelFunc
 	caches            map[string]UntypedCache
 	namedConfigs      map[string]CacheConfig
 	l2Engines         map[string]L2StoreEngine
 	l2Stores          map[string]L2Store
-	managedBuses      map[string]InvalidationBus
+	managedBuses      map[managedBusKey]InvalidationBus
+	pendingBuses      map[managedBusKey]*pendingManagedBus
+	unkeyedBuses      []InvalidationBus
 	instanceID        string
 	keyPrefix         string
 	listeners         []CacheEventListener
@@ -99,17 +114,21 @@ func NewCacheManager(
 	maps.Copy(named, cfg.NamedConfigs)
 	engines := make(map[string]L2StoreEngine, len(l2Engines))
 	maps.Copy(engines, l2Engines)
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	mgr := &DefaultCacheManager{
 		defaults:        defaults,
 		namedConfigs:    named,
 		caches:          make(map[string]UntypedCache),
 		l2Engines:       engines,
 		l2Stores:        make(map[string]L2Store),
-		managedBuses:    make(map[string]InvalidationBus),
+		managedBuses:    make(map[managedBusKey]InvalidationBus),
+		pendingBuses:    make(map[managedBusKey]*pendingManagedBus),
 		listeners:       append([]CacheEventListener(nil), listeners...),
 		invalidationBus: bus,
 		clock:           clock,
 		logger:          logger,
+		closeCtx:        closeCtx,
+		closeCancel:     closeCancel,
 		instanceID:      instanceID,
 		keyPrefix:       keyPrefix,
 	}
@@ -127,7 +146,9 @@ func (m *DefaultCacheManager) SubscribeInvalidation() Error {
 	if !ok {
 		return nil
 	}
-	return bus.Subscribe(m.ApplyRemoteInvalidation)
+	return bus.Subscribe(func(ctx context.Context, event *InvalidationEvent) Error {
+		return m.applyRemoteInvalidationFrom(ctx, bus, event)
+	})
 }
 
 func (m *DefaultCacheManager) InstanceID() string { return m.instanceID }
@@ -239,34 +260,74 @@ func (m *DefaultCacheManager) getOrCreateManagedBus(
 	ps messaging.PubSub,
 	failMode FailMode,
 ) (Optional[InvalidationBus], Error) {
-	m.busMu.Lock()
-	defer m.busMu.Unlock()
-
-	m.mu.RLock()
-	closed := m.closed
-	m.mu.RUnlock()
-	if closed {
-		return OptionalEmpty[InvalidationBus](), NewCacheError(CacheClosedErrorName, "cache manager is closed")
-	}
-
-	busKey := transportKey + "|" + topic
-	if existing, ok := m.managedBuses[busKey]; ok {
-		return OptionalOf(existing), nil
-	}
-
 	bus, err := NewMessagingInvalidationBus(
 		ps,
 		topic,
 		WithBusInstanceID(m.instanceID),
 		WithBusLogger(m.logger),
+		WithBusContext(m.closeCtx),
 	)
 	if err != nil {
 		return OptionalEmpty[InvalidationBus](), err
 	}
 
-	if subErr := bus.Subscribe(m.ApplyRemoteInvalidation); subErr != nil {
+	comparableTransport := reflect.TypeOf(ps).Comparable()
+	key := managedBusKey{transport: ps, topic: topic}
+
+	var pending *pendingManagedBus
+	m.busMu.Lock()
+	m.mu.RLock()
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed {
+		m.busMu.Unlock()
+		return OptionalEmpty[InvalidationBus](), NewCacheError(CacheClosedErrorName, "cache manager is closed")
+	}
+
+	if comparableTransport {
+		if existing, ok := m.managedBuses[key]; ok {
+			m.busMu.Unlock()
+			return OptionalOf(existing), nil
+		}
+		if inflight, ok := m.pendingBuses[key]; ok {
+			m.busMu.Unlock()
+			select {
+			case <-inflight.done:
+			case <-m.closeCtx.Done():
+				return OptionalEmpty[InvalidationBus](), NewCacheError(CacheClosedErrorName, "cache manager is closed")
+			}
+			if inflight.err != nil {
+				if failMode == FailModes.FAIL_CLOSED {
+					return OptionalEmpty[InvalidationBus](), inflight.err
+				}
+				return OptionalEmpty[InvalidationBus](), nil
+			}
+			return OptionalOf(inflight.bus), nil
+		}
+		pending = &pendingManagedBus{done: make(chan struct{})}
+		m.pendingBuses[key] = pending
+	}
+	m.busMu.Unlock()
+
+	finishPending := func(resolved InvalidationBus, resErr Error) {
+		if pending != nil {
+			pending.bus = resolved
+			pending.err = resErr
+			delete(m.pendingBuses, key)
+			close(pending.done)
+		}
+	}
+
+	// Subscribe WITHOUT holding m.busMu so slow/stalled brokers never block shutdown or other topics.
+	subErr := bus.Subscribe(func(ctx context.Context, event *InvalidationEvent) Error {
+		return m.applyRemoteInvalidationFrom(ctx, bus, event)
+	})
+	if subErr != nil {
 		//nolint:errcheck // Best-effort cleanup of failed subscription
 		_ = bus.Close()
+		m.busMu.Lock()
+		finishPending(nil, subErr)
+		m.busMu.Unlock()
 		if failMode == FailModes.FAIL_CLOSED {
 			return OptionalEmpty[InvalidationBus](), subErr
 		}
@@ -282,7 +343,25 @@ func (m *DefaultCacheManager) getOrCreateManagedBus(
 		return OptionalEmpty[InvalidationBus](), nil
 	}
 
-	m.managedBuses[busKey] = bus
+	m.busMu.Lock()
+	m.mu.RLock()
+	closed = m.closed
+	m.mu.RUnlock()
+	if closed {
+		closedErr := NewCacheError(CacheClosedErrorName, "cache manager is closed")
+		finishPending(nil, closedErr)
+		m.busMu.Unlock()
+		//nolint:errcheck // Best-effort cleanup when manager closed concurrently during Subscribe
+		_ = bus.Close()
+		return OptionalEmpty[InvalidationBus](), closedErr
+	}
+	if comparableTransport {
+		m.managedBuses[key] = bus
+	} else {
+		m.unkeyedBuses = append(m.unkeyedBuses, bus)
+	}
+	finishPending(bus, nil)
+	m.busMu.Unlock()
 	return OptionalOf[InvalidationBus](bus), nil
 }
 
@@ -399,11 +478,19 @@ func (m *DefaultCacheManager) ResolveCodec(codecType CodecType, compression Comp
 }
 
 func (m *DefaultCacheManager) ApplyRemoteInvalidation(ctx context.Context, event *InvalidationEvent) Error {
+	return m.applyRemoteInvalidationFrom(ctx, nil, event)
+}
+
+func (m *DefaultCacheManager) applyRemoteInvalidationFrom(
+	ctx context.Context,
+	sourceBus InvalidationBus,
+	event *InvalidationEvent,
+) Error {
 	if event == nil || (event.InstanceID != "" && event.InstanceID == m.instanceID) {
 		return nil
 	}
 	if event.CacheName != "" {
-		if c, ok := m.Lookup(event.CacheName).Get(); ok {
+		if c, ok := m.Lookup(event.CacheName).Get(); ok && cacheMatchesSourceBus(c, sourceBus) {
 			return c.ApplyRemoteInvalidation(ctx, event)
 		}
 		return nil
@@ -411,7 +498,9 @@ func (m *DefaultCacheManager) ApplyRemoteInvalidation(ctx context.Context, event
 	m.mu.RLock()
 	list := make([]UntypedCache, 0, len(m.caches))
 	for _, c := range m.caches {
-		list = append(list, c)
+		if cacheMatchesSourceBus(c, sourceBus) {
+			list = append(list, c)
+		}
 	}
 	m.mu.RUnlock()
 	for _, c := range list {
@@ -422,6 +511,26 @@ func (m *DefaultCacheManager) ApplyRemoteInvalidation(ctx context.Context, event
 	return nil
 }
 
+type invalidationBusAware interface {
+	invalidationBusRef() InvalidationBus
+}
+
+func cacheMatchesSourceBus(c UntypedCache, sourceBus InvalidationBus) bool {
+	if sourceBus == nil {
+		return true
+	}
+	aware, ok := c.(invalidationBusAware)
+	if !ok {
+		return false
+	}
+	targetBus := aware.invalidationBusRef()
+	if targetBus == nil {
+		return false
+	}
+	ta, tb := reflect.TypeOf(targetBus), reflect.TypeOf(sourceBus)
+	return ta == tb && ta.Comparable() && targetBus == sourceBus
+}
+
 func (m *DefaultCacheManager) Close() Error {
 	m.mu.Lock()
 	if m.closed {
@@ -429,6 +538,7 @@ func (m *DefaultCacheManager) Close() Error {
 		return nil
 	}
 	m.closed = true
+	m.closeCancel()
 	caches := make([]UntypedCache, 0, len(m.caches))
 	for _, c := range m.caches {
 		caches = append(caches, c)
@@ -440,11 +550,13 @@ func (m *DefaultCacheManager) Close() Error {
 	m.mu.Unlock()
 
 	m.busMu.Lock()
-	buses := make([]InvalidationBus, 0, len(m.managedBuses))
+	buses := make([]InvalidationBus, 0, len(m.managedBuses)+len(m.unkeyedBuses))
 	for _, b := range m.managedBuses {
 		buses = append(buses, b)
 	}
+	buses = append(buses, m.unkeyedBuses...)
 	m.managedBuses = nil
+	m.unkeyedBuses = nil
 	m.busMu.Unlock()
 
 	var firstErr Error
@@ -503,6 +615,7 @@ func GetCache[K comparable, V any](
 	}
 
 	var o CacheOptions[K, V]
+	o.KeyPrefix = manager.KeyPrefix()
 	for _, fn := range opts {
 		if fn != nil {
 			fn(&o)
@@ -548,9 +661,9 @@ func GetCache[K comparable, V any](
 		resolvedL2 = OptionalOf(o.L2Store)
 	}
 	if o.InvalidationBus == nil {
-		effectivePrefix := manager.KeyPrefix()
-		if o.KeyPrefix != "" {
-			effectivePrefix = o.KeyPrefix
+		effectivePrefix := strings.TrimSpace(o.KeyPrefix)
+		if effectivePrefix == "" {
+			effectivePrefix = defaultKeyPrefix
 		}
 		busOpt, err := manager.ResolveInvalidationBus(&cfg, effectivePrefix, resolvedL2)
 		if err != nil {

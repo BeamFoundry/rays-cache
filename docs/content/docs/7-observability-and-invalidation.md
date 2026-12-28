@@ -95,7 +95,7 @@ rays:
 
 ## 4. Cross-Instance L1 Invalidation (`InvalidationBus` & `rays/pkg/messaging`)
 
-When multiple application instances each maintain a local L1 cache in front of a shared database or L2 store, an instance mutating or clearing data broadcasts an `InvalidationEvent` so peer instances evict their stale L1 entries immediately.
+When multiple application instances each maintain a local L1 cache in front of a shared database or L2 store, an instance mutating or clearing data broadcasts an `InvalidationEvent` on a **best-effort** basis so peer instances can evict their stale L1 entries. Note that publication errors are logged without failing the cache mutation (even under `FAIL_CLOSED`), and native Redis/Valkey Pub/Sub delivery is at-most-once — peers may therefore retain stale L1 entries after a mutation until TTL/TTI expiry or a subsequent invalidation.
 
 ### Built-in Transport Resolution (`invalidation.mode`)
 
@@ -127,7 +127,7 @@ rays:
 ```
 
 - **Shared Topic & Deduplication**: By default, caches share `<keyPrefix>:invalidation` (or a custom `invalidation.topic` override). `DefaultCacheManager` deduplicates managed `MessagingInvalidationBus` instances per `(transport, topic)`, subscribes once to `ApplyRemoteInvalidation`, and cleanly closes all subscriptions before closing L2 stores during shutdown.
-- **Resilience**: Configuration errors (`NATIVE` on Memcached, `MESSAGING` without `MessagingProvider`, invalid `mode`) always fail fast. Transient `Subscribe` failures respect the cache's `failMode` (`FAIL_OPEN` logs a warning and continues without a bus; `FAIL_CLOSED` returns the error). Malformed incoming payloads are logged and dropped so persistent brokers do not infinite-retry poison messages.
+- **Resilience**: Configuration errors (`NATIVE` on Memcached, `MESSAGING` without `MessagingProvider`, invalid `mode`) always fail fast. For **managed buses** resolved per cache, transient `Subscribe` failures respect the cache's `failMode` (`FAIL_OPEN` logs a warning and continues without a bus; `FAIL_CLOSED` returns the error); by contrast, if a custom `InvalidationBus` Beam fails `Subscribe` during manager startup, startup returns that error even under `FAIL_OPEN`. Malformed incoming payloads are logged and dropped so persistent brokers do not infinite-retry poison messages.
 - **Self-Echo & Prefix Safety**: Incoming events with `event.InstanceID == manager.InstanceID()` are ignored to prevent echo loops, and each target `TieredCache` checks `event.KeyPrefix` before applying the invalidation:
   - `DELETE` evicts the encoded keys from L1 (and cancels queued write-behind writes for delete reasons, preserving L1-only eviction for `EVICTION`/`EXPIRED` reasons) without rebroadcasting.
   - `CLEAR` clears L1, advances the local load fence, and resets the cached L2 generation so the next L2 read fetches the new generation. When `WRITE_BEHIND` is enabled, a remote `CLEAR` also discards pending local writes and waits for in-flight batches so discarded writes do not reach L2.

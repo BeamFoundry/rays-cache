@@ -4,12 +4,15 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	goredis "github.com/redis/go-redis/v9"
 
 	. "github.com/BeamFoundry/rays/pkg/lang"
 	"github.com/BeamFoundry/rays/pkg/messaging"
 )
+
+const defaultRedisSubscribeTimeout = 5 * time.Second
 
 type redisSubscriptionConn interface {
 	Receive(ctx context.Context) (any, error)
@@ -20,21 +23,23 @@ type redisSubscriptionConn interface {
 // redisPubSub implements [messaging.PubSub] using Redis native PUBLISH / SUBSCRIBE
 // on top of the L2 [Store]'s underlying go-redis client.
 type redisPubSub struct {
-	client      redisClient
-	subscribeFn func(ctx context.Context, channel string) redisSubscriptionConn
-	subs        map[*redisSubscription]struct{}
-	name        string
-	mu          sync.Mutex
-	closed      bool
+	client           redisClient
+	subscribeFn      func(ctx context.Context, channel string) redisSubscriptionConn
+	subs             map[*redisSubscription]struct{}
+	name             string
+	subscribeTimeout time.Duration
+	mu               sync.Mutex
+	closed           bool
 }
 
 var _ messaging.PubSub = (*redisPubSub)(nil)
 
 func newRedisPubSub(name string, client redisClient) *redisPubSub {
 	return &redisPubSub{
-		name:   name,
-		client: client,
-		subs:   make(map[*redisSubscription]struct{}),
+		name:             name,
+		client:           client,
+		subs:             make(map[*redisSubscription]struct{}),
+		subscribeTimeout: defaultRedisSubscribeTimeout,
 	}
 }
 
@@ -148,9 +153,16 @@ func (p *redisPubSub) Subscribe(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	conn := p.openSubscription(ctx, topic)
-	// Wait for the server's SUBSCRIBE confirmation before returning so immediate publishes are not missed.
-	if _, err := conn.Receive(ctx); err != nil {
+	ackCtx := ctx
+	var ackCancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		ackCtx, ackCancel = context.WithTimeout(ctx, p.subscribeTimeout)
+		defer ackCancel()
+	}
+
+	conn := p.openSubscription(ackCtx, topic)
+	// Wait for the server's SUBSCRIBE confirmation with a bounded deadline so stalled servers cannot hang callers.
+	if _, err := conn.Receive(ackCtx); err != nil {
 		//nolint:errcheck // Best-effort close on failed SUBSCRIBE confirmation
 		_ = conn.Close()
 		return nil, messaging.NewMessagingWrappedError(messaging.MessagingSubscribeErrorName, err, "store", p.name, "topic", topic)
@@ -184,7 +196,7 @@ func (p *redisPubSub) Subscribe(
 			case <-subCtx.Done():
 				return
 			case raw, ok := <-ch:
-				if !ok {
+				if !ok || subCtx.Err() != nil {
 					return
 				}
 				m := messaging.NewMessage("", []byte(raw.Payload))
@@ -238,6 +250,9 @@ func (s *redisSubscription) Topic() string {
 	return s.topic
 }
 
+// Close stops future message delivery and closes the underlying Redis Pub/Sub connection.
+// It intentionally does not block waiting for the delivery goroutine so calling Close from
+// inside a delivery handler returns immediately without deadlocking.
 func (s *redisSubscription) Close() Error {
 	s.closeOnce.Do(func() {
 		s.parent.mu.Lock()
@@ -248,7 +263,6 @@ func (s *redisSubscription) Close() Error {
 		if err := s.conn.Close(); err != nil {
 			s.closeErr = messaging.NewMessagingWrappedError(messaging.MessagingSubscribeErrorName, err, "store", s.parent.name, "topic", s.topic)
 		}
-		<-s.done
 	})
 	return s.closeErr
 }
