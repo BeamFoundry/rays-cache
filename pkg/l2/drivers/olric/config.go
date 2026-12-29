@@ -27,6 +27,7 @@ const (
 
 	defaultHost            = "127.0.0.1"
 	defaultPort            = olricconfig.DefaultPort
+	maxPort                = 65535
 	defaultInstance        = "primary"
 	driverName             = "olric"
 	defaultDMap            = "rays-cache"
@@ -52,6 +53,20 @@ type OlricTLSConfigProvider interface {
 }
 
 type olricInstanceConfig struct {
+	dialTimeout               *time.Duration
+	readTimeout               *time.Duration
+	writeTimeout              *time.Duration
+	routingTableFetchInterval *time.Duration
+	startTimeout              *time.Duration
+	shutdownTimeout           *time.Duration
+	partitionCount            *uint64
+	port                      *int
+	poolSize                  *int
+	minIdleConns              *int
+	maxRetries                *int
+	bindPort                  *int
+	memberlistBindPort        *int
+	replicaCount              *int
 	mode                      string
 	host                      string
 	dmap                      string
@@ -64,20 +79,6 @@ type olricInstanceConfig struct {
 	logLevel                  string
 	addrs                     []string
 	peers                     []string
-	dialTimeout               time.Duration
-	readTimeout               time.Duration
-	writeTimeout              time.Duration
-	routingTableFetchInterval time.Duration
-	startTimeout              time.Duration
-	shutdownTimeout           time.Duration
-	partitionCount            uint64
-	port                      int
-	poolSize                  int
-	minIdleConns              int
-	maxRetries                int
-	bindPort                  int
-	memberlistBindPort        int
-	replicaCount              int
 }
 
 var loadOlricConfigFile = olricconfig.Load
@@ -94,6 +95,115 @@ func (c *olricInstanceConfig) resolvedMode() (string, Error) {
 			CacheConfigErrorName,
 			"invalid olric mode; expected client or embedded",
 			"mode", c.mode,
+		)
+	}
+}
+
+func validatePortPtr(field string, p *int) Error {
+	if p == nil {
+		return nil
+	}
+	if *p <= 0 || *p > maxPort {
+		return NewCacheError(CacheConfigErrorName, "olric "+field+" must be between 1 and 65535", field, *p)
+	}
+	return nil
+}
+
+func validateNonNegativeIntPtr(field string, p *int) Error {
+	if p != nil && *p < 0 {
+		return NewCacheError(CacheConfigErrorName, "olric "+field+" must be >= 0", field, *p)
+	}
+	return nil
+}
+
+func validateNonNegativeDurationPtr(field string, p *time.Duration) Error {
+	if p != nil && *p < 0 {
+		return NewCacheError(CacheConfigErrorName, "olric "+field+" must be non-negative", field, *p)
+	}
+	return nil
+}
+
+func validateReadWriteTimeoutPtr(field string, p *time.Duration) Error {
+	if p != nil && *p < 0 && *p != -1 {
+		return NewCacheError(CacheConfigErrorName, "olric "+field+" must be >= 0 or -1", field, *p)
+	}
+	return nil
+}
+
+func validatePositiveDurationPtr(field string, p *time.Duration) Error {
+	if p != nil && *p <= 0 {
+		return NewCacheError(CacheConfigErrorName, "olric "+field+" must be > 0", field, *p)
+	}
+	return nil
+}
+
+func (c *olricInstanceConfig) validate() (string, Error) {
+	mode, err := c.resolvedMode()
+	if err != nil {
+		return "", err
+	}
+	if err := validatePortPtr("port", c.port); err != nil {
+		return "", err
+	}
+	if err := validatePortPtr("bindPort", c.bindPort); err != nil {
+		return "", err
+	}
+	if err := validatePortPtr("memberlistBindPort", c.memberlistBindPort); err != nil {
+		return "", err
+	}
+	if err := validateNonNegativeIntPtr("poolSize", c.poolSize); err != nil {
+		return "", err
+	}
+	if err := validateNonNegativeIntPtr("minIdleConns", c.minIdleConns); err != nil {
+		return "", err
+	}
+	if c.maxRetries != nil && *c.maxRetries < -1 {
+		return "", NewCacheError(CacheConfigErrorName, "olric maxRetries must be >= -1", "maxRetries", *c.maxRetries)
+	}
+	if c.replicaCount != nil && *c.replicaCount < 1 {
+		return "", NewCacheError(CacheConfigErrorName, "olric replicaCount must be >= 1", "replicaCount", *c.replicaCount)
+	}
+	if c.partitionCount != nil && *c.partitionCount == 0 {
+		return "", NewCacheError(CacheConfigErrorName, "olric partitionCount must be >= 1", "partitionCount", *c.partitionCount)
+	}
+	if err := validateNonNegativeDurationPtr("dialTimeout", c.dialTimeout); err != nil {
+		return "", err
+	}
+	if err := validateReadWriteTimeoutPtr("readTimeout", c.readTimeout); err != nil {
+		return "", err
+	}
+	if err := validateReadWriteTimeoutPtr("writeTimeout", c.writeTimeout); err != nil {
+		return "", err
+	}
+	if err := validatePositiveDurationPtr("routingTableFetchInterval", c.routingTableFetchInterval); err != nil {
+		return "", err
+	}
+	if err := validatePositiveDurationPtr("startTimeout", c.startTimeout); err != nil {
+		return "", err
+	}
+	if err := validatePositiveDurationPtr("shutdownTimeout", c.shutdownTimeout); err != nil {
+		return "", err
+	}
+	if mode == ModeEmbedded && strings.TrimSpace(c.configFile) == "" {
+		if _, envErr := c.resolvedEnvironment(); envErr != nil {
+			return "", envErr
+		}
+	}
+	return mode, nil
+}
+
+func (c *olricInstanceConfig) resolvedEnvironment() (string, Error) {
+	env := strings.ToLower(strings.TrimSpace(c.environment))
+	switch env {
+	case "", envLocal:
+		return envLocal, nil
+	case envLAN, envWAN:
+		return env, nil
+	default:
+		return "", NewCacheError(
+			CacheConfigErrorName,
+			"invalid olric embedded environment; expected local, lan, or wan",
+			"environment", c.environment,
 		)
 	}
 }
@@ -119,33 +229,47 @@ func (c *olricInstanceConfig) resolvedAddrs() []string {
 		if host == "" {
 			host = defaultHost
 		}
-		port := c.port
-		if port <= 0 {
-			port = defaultPort
+		port := defaultPort
+		if c.port != nil {
+			port = *c.port
 		}
 		addrs = []string{net.JoinHostPort(host, strconv.Itoa(port))}
 	}
 	return addrs
 }
 
+func (c *olricInstanceConfig) resolvedStartTimeout() time.Duration {
+	if c.startTimeout != nil {
+		return *c.startTimeout
+	}
+	return 0
+}
+
+func (c *olricInstanceConfig) resolvedShutdownTimeout() time.Duration {
+	if c.shutdownTimeout != nil {
+		return *c.shutdownTimeout
+	}
+	return 0
+}
+
 func (c *olricInstanceConfig) applyClientSettings(clientCfg *olricconfig.Client) {
-	if c.dialTimeout != 0 {
-		clientCfg.DialTimeout = c.dialTimeout
+	if c.dialTimeout != nil {
+		clientCfg.DialTimeout = *c.dialTimeout
 	}
-	if c.readTimeout != 0 {
-		clientCfg.ReadTimeout = c.readTimeout
+	if c.readTimeout != nil {
+		clientCfg.ReadTimeout = *c.readTimeout
 	}
-	if c.writeTimeout != 0 {
-		clientCfg.WriteTimeout = c.writeTimeout
+	if c.writeTimeout != nil {
+		clientCfg.WriteTimeout = *c.writeTimeout
 	}
-	if c.poolSize != 0 {
-		clientCfg.PoolSize = c.poolSize
+	if c.poolSize != nil {
+		clientCfg.PoolSize = *c.poolSize
 	}
-	if c.minIdleConns != 0 {
-		clientCfg.MinIdleConns = c.minIdleConns
+	if c.minIdleConns != nil {
+		clientCfg.MinIdleConns = *c.minIdleConns
 	}
-	if c.maxRetries != 0 {
-		clientCfg.MaxRetries = c.maxRetries
+	if c.maxRetries != nil {
+		clientCfg.MaxRetries = *c.maxRetries
 	}
 	if c.password != "" {
 		if clientCfg.Authentication == nil {
@@ -163,8 +287,8 @@ func (c *olricInstanceConfig) toClientConfig() *olricconfig.Client {
 
 func (c *olricInstanceConfig) clusterClientOptions(clientCfg *olricconfig.Client) []olriclib.ClusterClientOption {
 	opts := []olriclib.ClusterClientOption{olriclib.WithConfig(clientCfg)}
-	if c.routingTableFetchInterval > 0 {
-		opts = append(opts, olriclib.WithRoutingTableFetchInterval(c.routingTableFetchInterval))
+	if c.routingTableFetchInterval != nil {
+		opts = append(opts, olriclib.WithRoutingTableFetchInterval(*c.routingTableFetchInterval))
 	}
 	return opts
 }
@@ -178,17 +302,9 @@ func (c *olricInstanceConfig) toEmbeddedConfig() (*olricconfig.Config, Error) {
 		}
 		cfg = loaded
 	} else {
-		env := strings.ToLower(strings.TrimSpace(c.environment))
-		switch env {
-		case "", envLocal:
-			env = envLocal
-		case envLAN, envWAN:
-		default:
-			return nil, NewCacheError(
-				CacheConfigErrorName,
-				"invalid olric embedded environment; expected local, lan, or wan",
-				"environment", c.environment,
-			)
+		env, envErr := c.resolvedEnvironment()
+		if envErr != nil {
+			return nil, envErr
 		}
 		cfg = olricconfig.New(env)
 	}
@@ -201,26 +317,26 @@ func (c *olricInstanceConfig) toEmbeddedConfig() (*olricconfig.Config, Error) {
 	if c.bindAddr != "" {
 		cfg.BindAddr = c.bindAddr
 	}
-	if c.bindPort > 0 {
-		cfg.BindPort = c.bindPort
+	if c.bindPort != nil {
+		cfg.BindPort = *c.bindPort
 	}
 	if cfg.MemberlistConfig != nil {
 		if c.memberlistBindAddr != "" {
 			cfg.MemberlistConfig.BindAddr = c.memberlistBindAddr
 		}
-		if c.memberlistBindPort > 0 {
-			cfg.MemberlistConfig.BindPort = c.memberlistBindPort
-			cfg.MemberlistConfig.AdvertisePort = c.memberlistBindPort
+		if c.memberlistBindPort != nil {
+			cfg.MemberlistConfig.BindPort = *c.memberlistBindPort
+			cfg.MemberlistConfig.AdvertisePort = *c.memberlistBindPort
 		}
 	}
 	if len(c.peers) > 0 {
 		cfg.Peers = append([]string(nil), c.peers...)
 	}
-	if c.replicaCount > 0 {
-		cfg.ReplicaCount = c.replicaCount
+	if c.replicaCount != nil {
+		cfg.ReplicaCount = *c.replicaCount
 	}
-	if c.partitionCount > 0 {
-		cfg.PartitionCount = c.partitionCount
+	if c.partitionCount != nil {
+		cfg.PartitionCount = *c.partitionCount
 	}
 	if c.logLevel != "" {
 		cfg.LogLevel = strings.ToUpper(strings.TrimSpace(c.logLevel))
@@ -241,6 +357,16 @@ type OlricConfigurationProperties struct {
 }
 
 var _, _ = any(&OlricConfigurationProperties{}).(Stereotype)
+
+func (p *OlricConfigurationProperties) validate() Error {
+	for name := range p.olric {
+		cfg := p.olric[name]
+		if _, err := cfg.validate(); err != nil {
+			return NewCacheWrappedError(CacheConfigErrorName, err, "instance", name)
+		}
+	}
+	return nil
+}
 
 func (p *OlricConfigurationProperties) configFor(instance string) olricInstanceConfig {
 	if cfg, ok := p.olric[instance]; ok {

@@ -207,10 +207,10 @@ rays:
           metaDmap: "rays-cache-meta"
         embedded:
           mode: embedded
-          environment: local       # "local" (default), "lan", or "wan"
-          bindAddr: "127.0.0.1"
+          environment: lan         # "local" (default), "lan", or "wan"
+          bindAddr: "10.0.0.1"     # Reachable address for cluster peers (use 127.0.0.1 for single-host local)
           bindPort: 3320
-          memberlistBindAddr: "127.0.0.1"
+          memberlistBindAddr: "10.0.0.1"
           memberlistBindPort: 3322
           peers:
             - "10.0.0.2:3322"
@@ -231,8 +231,8 @@ Implement any of these interfaces as a Rays Beam to customize client options, em
 
 ### Operational Notes
 - **Key Safety**: Olric's `ramblock` engine stores key length in a single byte (`uint8`, max 255 bytes). Empty keys, keys longer than 255 bytes, and keys starting with `"ol:sha256:"` are deterministically hashed (`ol:sha256:<hex>`) consistently across all operations.
-- **Expiration & Backfill Clamping**: Positive sub-millisecond TTLs are normalized up to `1ms` for `PX`. `Get` and `GetMany` convert Olric's Unix-millisecond expiry timestamps into remaining TTLs for accurate L1 backfill clamping; entries whose expiry has already elapsed are treated as misses.
-- **Generation Isolation**: Configure `metaDmap` when you enable LRU eviction or memory limits on your primary data `dmap` in Olric so namespace generation counters remain isolated in a non-evicting DMap.
+- **Expiration & Backfill Clamping**: Positive sub-millisecond TTLs are normalized up to `1ms` for `PX`. `Get` and `GetMany` convert Olric's Unix-millisecond expiry timestamps into remaining TTLs for accurate L1 backfill clamping; entries whose expiry has already elapsed are treated as misses. To preserve the `L2Store` zero-TTL (`Set(..., 0)` = no expiration) contract, the data `dmap` must keep Olric's default `ttlDuration` unset / `0` (in embedded mode, a non-zero effective `TTLDuration` on the data DMap is rejected with `CacheConfigurationError`; in client mode, configure the external cluster's data DMap with `ttlDuration` unset / `0`).
+- **Generation Isolation**: Namespace generation counters must never expire or be evicted — otherwise `GetGeneration` returns `0` after metadata loss and can re-expose surviving generation-`0` entries after `Clear()`. Configure `metaDmap` with expiration (`ttlDuration`, `maxIdleDuration`) and eviction (`maxKeys`, `maxInuse`, `evictionPolicy: NONE`) disabled. Note that in Olric, a separate `metaDmap` inherits global `dmaps` expiration/eviction settings unless explicitly overridden under `dmaps.custom.<metaDmap>` (in embedded mode, violating metadata DMap configurations are rejected with `CacheConfigurationError`; in client mode, add a per-DMap override in the external Olric cluster whenever global `dmaps` settings enable expiration or eviction).
 - **Native Pub/Sub Invalidation**: `Store` implements `NativePubSubProvider` (`PubSub() messaging.PubSub`) using Olric's cluster-wide `PUBLISH`/`SUBSCRIBE`. Under default `invalidation.mode: AUTO`, caches backed by Olric automatically propagate L1 invalidations across all peers without requiring an external message broker.
 
 ---

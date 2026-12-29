@@ -27,20 +27,7 @@ type olricSubscriptionConn interface {
 
 type olricPubSubClient interface {
 	Publish(ctx context.Context, channel string, message any) (int64, error)
-	Subscribe(ctx context.Context, channels ...string) olricSubscriptionConn
-}
-
-type pubSubAdapter struct {
-	ps *olriclib.PubSub
-}
-
-//nolint:wrapcheck // Internal adapter preserves raw Olric errors for wrapping by olricPubSub
-func (a pubSubAdapter) Publish(ctx context.Context, channel string, message any) (int64, error) {
-	return a.ps.Publish(ctx, channel, message)
-}
-
-func (a pubSubAdapter) Subscribe(ctx context.Context, channels ...string) olricSubscriptionConn {
-	return a.ps.Subscribe(ctx, channels...)
+	Subscribe(ctx context.Context, channels ...string) *goredis.PubSub
 }
 
 // olricPubSub implements [messaging.PubSub] using Olric's native cluster-wide PUBLISH / SUBSCRIBE
@@ -48,6 +35,7 @@ func (a pubSubAdapter) Subscribe(ctx context.Context, channels ...string) olricS
 type olricPubSub struct {
 	client           olricClient
 	ps               olricPubSubClient
+	subscribeFn      func(ctx context.Context, channel string) olricSubscriptionConn
 	subs             map[*olricSubscription]struct{}
 	name             string
 	pubsubOpts       []olriclib.PubSubOption
@@ -66,6 +54,13 @@ func newOlricPubSub(name string, client olricClient, opts ...olriclib.PubSubOpti
 		subs:             make(map[*olricSubscription]struct{}),
 		subscribeTimeout: defaultOlricSubscribeTimeout,
 	}
+}
+
+func (p *olricPubSub) openSubscription(ctx context.Context, ps olricPubSubClient, channel string) olricSubscriptionConn {
+	if p.subscribeFn != nil {
+		return p.subscribeFn(ctx, channel)
+	}
+	return ps.Subscribe(ctx, channel)
 }
 
 func (p *olricPubSub) ensurePubSub(errName, topic string) (olricPubSubClient, Error) {
@@ -193,7 +188,7 @@ func (p *olricPubSub) Subscribe(
 		defer ackCancel()
 	}
 
-	conn := ps.Subscribe(ackCtx, topic)
+	conn := p.openSubscription(ackCtx, ps, topic)
 	// Wait for SUBSCRIBE confirmation with a bounded deadline so stalled nodes cannot hang callers.
 	if _, err := conn.Receive(ackCtx); err != nil {
 		//nolint:errcheck // Best-effort close on failed SUBSCRIBE confirmation

@@ -220,13 +220,14 @@ func (p *fakePubSubClient) Publish(_ context.Context, channel string, message an
 	return int64(len(conns)), nil
 }
 
-func (p *fakePubSubClient) Subscribe(_ context.Context, channels ...string) olricSubscriptionConn {
+func (p *fakePubSubClient) Subscribe(ctx context.Context, channels ...string) *goredis.PubSub {
+	raw := goredis.NewClient(&goredis.Options{Addr: "127.0.0.1:1"})
+	return raw.Subscribe(ctx, channels...)
+}
+
+func (p *fakePubSubClient) openFakeSub(_ context.Context, chName string) olricSubscriptionConn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	chName := ""
-	if len(channels) > 0 {
-		chName = channels[0]
-	}
 	var conn *fakeSubConn
 	if p.nextSub != nil {
 		conn = p.nextSub(chName)
@@ -456,29 +457,35 @@ var _ = Describe("Olric L2 Driver", func() {
 			Expect(err.Error()).To(ContainSubstring("invalid olric mode"))
 		})
 
-		It("resolves DMaps, addrs, and client options cleanly", func() {
+		It("resolves DMaps, addrs, timeouts, and client options cleanly", func() {
 			var def olricInstanceConfig
 			Expect(def.resolvedDMap()).To(Equal(defaultDMap))
 			Expect(def.resolvedMetaDMap()).To(Equal(defaultDMap))
 			Expect(def.resolvedAddrs()).To(Equal([]string{"127.0.0.1:3320"}))
+			Expect(def.resolvedStartTimeout()).To(Equal(time.Duration(0)))
+			Expect(def.resolvedShutdownTimeout()).To(Equal(time.Duration(0)))
 
 			cfg := olricInstanceConfig{
 				host:                      "10.0.0.5",
-				port:                      4420,
+				port:                      new(4420),
 				dmap:                      "app-cache",
 				metaDmap:                  "app-meta",
 				password:                  "secret",
-				dialTimeout:               2 * time.Second,
-				readTimeout:               3 * time.Second,
-				writeTimeout:              4 * time.Second,
-				poolSize:                  25,
-				minIdleConns:              5,
-				maxRetries:                4,
-				routingTableFetchInterval: 30 * time.Second,
+				dialTimeout:               new(2 * time.Second),
+				readTimeout:               new(3 * time.Second),
+				writeTimeout:              new(4 * time.Second),
+				poolSize:                  new(25),
+				minIdleConns:              new(5),
+				maxRetries:                new(4),
+				routingTableFetchInterval: new(30 * time.Second),
+				startTimeout:              new(8 * time.Second),
+				shutdownTimeout:           new(6 * time.Second),
 			}
 			Expect(cfg.resolvedDMap()).To(Equal("app-cache"))
 			Expect(cfg.resolvedMetaDMap()).To(Equal("app-meta"))
 			Expect(cfg.resolvedAddrs()).To(Equal([]string{"10.0.0.5:4420"}))
+			Expect(cfg.resolvedStartTimeout()).To(Equal(8 * time.Second))
+			Expect(cfg.resolvedShutdownTimeout()).To(Equal(6 * time.Second))
 
 			clientCfg := cfg.toClientConfig()
 			Expect(clientCfg.DialTimeout).To(Equal(2 * time.Second))
@@ -501,16 +508,74 @@ var _ = Describe("Olric L2 Driver", func() {
 			Expect(multi.resolvedAddrs()).To(Equal([]string{"n1:3320", "n2:3320"}))
 		})
 
+		It("validates numeric and duration settings and rejects invalid values", func() {
+			// Valid default & sentinel values
+			valid := olricInstanceConfig{
+				port:                      new(3320),
+				bindPort:                  new(3320),
+				memberlistBindPort:        new(3322),
+				poolSize:                  new(10),
+				minIdleConns:              new(0),
+				maxRetries:                new(-1),
+				replicaCount:              new(1),
+				partitionCount:            new(uint64(271)),
+				dialTimeout:               new(time.Second),
+				readTimeout:               new(time.Duration(-1)),
+				writeTimeout:              new(time.Duration(-1)),
+				routingTableFetchInterval: new(time.Minute),
+				startTimeout:              new(5 * time.Second),
+				shutdownTimeout:           new(5 * time.Second),
+			}
+			mode, err := valid.validate()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mode).To(Equal(ModeClient))
+
+			invalidCases := []olricInstanceConfig{
+				{mode: "bad"},
+				{port: new(0)},
+				{port: new(-1)},
+				{port: new(70000)},
+				{bindPort: new(-1)},
+				{memberlistBindPort: new(0)},
+				{poolSize: new(-1)},
+				{minIdleConns: new(-1)},
+				{maxRetries: new(-2)},
+				{replicaCount: new(0)},
+				{replicaCount: new(-1)},
+				{partitionCount: new(uint64(0))},
+				{dialTimeout: new(-time.Second)},
+				{readTimeout: new(-2 * time.Second)},
+				{writeTimeout: new(-2 * time.Second)},
+				{routingTableFetchInterval: new(time.Duration(0))},
+				{startTimeout: new(time.Duration(0))},
+				{shutdownTimeout: new(-time.Second)},
+				{mode: ModeEmbedded, environment: "mars"},
+			}
+			for _, tc := range invalidCases {
+				_, vErr := tc.validate()
+				Expect(vErr).To(HaveOccurred())
+				Expect(vErr.Name()).To(Equal(CacheConfigErrorName))
+			}
+
+			// OlricConfigurationProperties.validate catches any invalid named instance.
+			badProps := &OlricConfigurationProperties{
+				olric: map[string]olricInstanceConfig{
+					"broken": {port: new(-1)},
+				},
+			}
+			Expect(badProps.validate()).To(HaveOccurred())
+		})
+
 		It("builds embedded config from environment or configFile and rejects invalid values", func() {
 			cfg := olricInstanceConfig{
 				environment:        "lan",
 				bindAddr:           "127.0.0.1",
-				bindPort:           4320,
+				bindPort:           new(4320),
 				memberlistBindAddr: "127.0.0.1",
-				memberlistBindPort: 4322,
+				memberlistBindPort: new(4322),
 				peers:              []string{"127.0.0.1:4323"},
-				replicaCount:       2,
-				partitionCount:     128,
+				replicaCount:       new(2),
+				partitionCount:     new(uint64(128)),
 				logLevel:           "warn",
 				password:           "topsecret",
 			}
@@ -824,32 +889,27 @@ var _ = Describe("Olric L2 Driver", func() {
 	})
 
 	Describe("Constructors, adapters, and embedded lifecycle", func() {
-		It("covers thin adapters over real olriclib interfaces and in-memory olriclib.New", func() {
+		It("covers thin adapters over real olriclib interfaces without poisoning Olric global checkpoints", func() {
 			// Exercise default openClusterClient error path (no sockets opened for nil addrs).
 			_, err := openClusterClient(nil)
 			Expect(err).To(HaveOccurred())
 
-			// Exercise default newEmbeddedNode error and success (olriclib.New opens zero sockets).
+			// Exercise default newEmbeddedNode error path (olriclib.New(nil) fails before server.New/checkpoint.Add).
 			_, err = newEmbeddedNode(nil)
 			Expect(err).To(HaveOccurred())
 
+			// Exercise newEmbeddedNode success + wrapEmbeddedNode + newEmbeddedClient without creating a real unstarted Server.
+			origCreate := createEmbeddedDB
+			defer func() { createEmbeddedDB = origCreate }()
+			createEmbeddedDB = func(_ *olricconfig.Config) (*olriclib.Olric, error) {
+				return &olriclib.Olric{}, nil
+			}
 			embCfg := olricconfig.New(envLocal)
 			embCfg.BindAddr = "127.0.0.1"
 			node, err := newEmbeddedNode(embCfg)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(node.localAddr).To(Equal("127.0.0.1:" + strconv.Itoa(olricconfig.DefaultPort)))
-
-			embClient := node.newEmbeddedClient()
-			// Exercise pubSubAdapter using canceled context (zero sockets dialed).
-			ps, psErr := embClient.NewPubSub(olriclib.ToAddress("127.0.0.1:1"))
-			Expect(psErr).NotTo(HaveOccurred())
-			canceledCtx, cancel := context.WithCancel(context.Background())
-			cancel()
-			_, pubErr := ps.Publish(canceledCtx, "ch", []byte("x"))
-			Expect(pubErr).To(HaveOccurred())
-			rawSub := ps.Subscribe(canceledCtx, "ch")
-			Expect(rawSub.Close()).NotTo(HaveOccurred())
-			Expect(node.shutdown(ctx)).NotTo(HaveOccurred())
+			Expect(node.newEmbeddedClient()).NotTo(BeNil())
 
 			// Exercise clientAdapter and dmapAdapter directly via stubExternalClient/stubExternalDMap.
 			stubDM := &stubExternalDMap{}
@@ -966,7 +1026,7 @@ var _ = Describe("Olric L2 Driver", func() {
 			_, err = NewEmbeddedStore("e2", olricconfig.New(envLocal), "", "", time.Second, time.Second)
 			Expect(err).To(HaveOccurred())
 
-			// 4. Start times out waiting for Started
+			// 4. Start times out waiting for Started (stuck start -> waitTimer expires -> shutdown unblocks)
 			unblock := make(chan struct{})
 			newEmbeddedNode = func(_ *olricconfig.Config) (*olricEmbeddedNode, error) {
 				return &olricEmbeddedNode{
@@ -984,9 +1044,82 @@ var _ = Describe("Olric L2 Driver", func() {
 					},
 				}, nil
 			}
-			_, err = NewEmbeddedStore("e3", olricconfig.New(envLocal), "", "", 15*time.Millisecond, 0)
+			_, err = NewEmbeddedStore("e3", olricconfig.New(envLocal), "", "", 10*time.Millisecond, 20*time.Millisecond)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("timed out"))
+
+			// 4b. Delayed startup fires Started after timeout -> cleanup waits for Started, shuts down, and awaits exit.
+			delayedDone := make(chan struct{})
+			delayedShutCalled := false
+			newEmbeddedNode = func(c *olricconfig.Config) (*olricEmbeddedNode, error) {
+				return &olricEmbeddedNode{
+					start: func() error {
+						time.Sleep(25 * time.Millisecond)
+						c.Started()
+						<-delayedDone
+						return nil
+					},
+					shutdown: func(_ context.Context) error {
+						delayedShutCalled = true
+						select {
+						case <-delayedDone:
+						default:
+							close(delayedDone)
+						}
+						return nil
+					},
+				}, nil
+			}
+			_, err = NewEmbeddedStore("e3b", olricconfig.New(envLocal), "", "", 5*time.Millisecond, time.Second)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("timed out"))
+			Expect(delayedShutCalled).To(BeTrue())
+
+			// 4c. Validate embedded DMap config rejections (data default TTL, meta expiry/eviction) and Custom override acceptance.
+			Expect(effectiveDMapConfig(nil, "any")).To(Equal(olricconfig.DMap{}))
+
+			dataTTLCfg := olricconfig.New(envLocal)
+			dataTTLCfg.DMaps.TTLDuration = time.Minute
+			_, err = NewEmbeddedStore("e-ttl", dataTTLCfg, "data", "meta", time.Second, time.Second)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal(CacheConfigErrorName))
+
+			metaIdleCfg := olricconfig.New(envLocal)
+			metaIdleCfg.DMaps.MaxIdleDuration = time.Minute
+			_, err = NewEmbeddedStore("e-idle", metaIdleCfg, "data", "meta", time.Second, time.Second)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal(CacheConfigErrorName))
+
+			metaEvictCfg := olricconfig.New(envLocal)
+			metaEvictCfg.DMaps.EvictionPolicy = olricconfig.LRUEviction
+			metaEvictCfg.DMaps.MaxKeys = 100
+			_, err = NewEmbeddedStore("e-evict", metaEvictCfg, "data", "meta", time.Second, time.Second)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal(CacheConfigErrorName))
+
+			// Custom override on metaDmap disabling expiry/eviction passes validation even with global MaxIdleDuration + LRU!
+			isoCfg := olricconfig.New(envLocal)
+			isoCfg.DMaps.MaxIdleDuration = time.Minute
+			isoCfg.DMaps.EvictionPolicy = olricconfig.LRUEviction
+			isoCfg.DMaps.MaxKeys = 100
+			isoCfg.DMaps.Custom = map[string]olricconfig.DMap{
+				"meta": {EvictionPolicy: "NONE"},
+			}
+			Expect(validateEmbeddedDMapConfig(isoCfg, "data", "meta", "olric:iso")).NotTo(HaveOccurred())
+
+			// 4d. Cover remaining cleanupTimedOutStart & waitForStartExit branches (timeout<=0, startErrCh, timer.C).
+			earlyErrCh := make(chan error, 1)
+			earlyErrCh <- errors.New("early exit")
+			earlyShut := false
+			cleanupTimedOutStart(&olricEmbeddedNode{
+				shutdown: func(_ context.Context) error {
+					earlyShut = true
+					return nil
+				},
+			}, make(chan struct{}), earlyErrCh, 0)
+			Expect(earlyShut).To(BeTrue())
+
+			waitForStartExit(make(chan error), 5*time.Millisecond)
 
 			// 5. Started fires, DMap init fails -> cleans up node
 			newEmbeddedNode = func(cfg *olricconfig.Config) (*olricEmbeddedNode, error) {
@@ -1059,6 +1192,16 @@ var _ = Describe("Olric L2 Driver", func() {
 		BeforeEach(func() {
 			fc = newFakeInternalClient(nowFn)
 			ps = newOlricPubSub("olric:test", fc)
+			ps.subscribeFn = fc.ps.openFakeSub
+		})
+
+		It("covers default openSubscription path when subscribeFn is nil", func() {
+			rawPS := newOlricPubSub("olric:raw", fc)
+			canceledCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			_, err := rawPS.Subscribe(canceledCtx, "inv:raw", func(_ context.Context, _ *messaging.Message) Error { return nil })
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal(messaging.MessagingSubscribeErrorName))
 		})
 
 		It("publishes, batches, subscribes, receives messages, and handles self-close inside handler", func() {
@@ -1225,13 +1368,6 @@ var _ = Describe("Olric L2 Driver", func() {
 						"environment": "local",
 						"dmap":        "emb-users",
 					},
-					"badmode": map[string]any{
-						"mode": "invalid",
-					},
-					"badenv": map[string]any{
-						"mode":        "embedded",
-						"environment": "jupiter",
-					},
 				},
 			}, "rays.cache.l2")).NotTo(HaveOccurred())
 			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
@@ -1256,11 +1392,32 @@ var _ = Describe("Olric L2 Driver", func() {
 			Expect(embOverride.instance).To(Equal("emb"))
 			Expect(s2.Close()).NotTo(HaveOccurred())
 
-			// Invalid mode & invalid embedded env propagate CacheConfigError
-			_, err = eng.Store("badmode")
+			// Direct engine validation failure (invalid mode & invalid configFile error in embedded mode)
+			badEng := &olricStoreEngine{
+				props: &OlricConfigurationProperties{
+					olric: map[string]olricInstanceConfig{
+						"badmode": {mode: "invalid"},
+						"badfile": {mode: ModeEmbedded, configFile: "/nonexistent/olric.yaml"},
+					},
+				},
+			}
+			_, err = badEng.Store("badmode")
 			Expect(err).To(HaveOccurred())
-			_, err = eng.Store("badenv")
+			_, err = badEng.Store("badfile")
 			Expect(err).To(HaveOccurred())
+		})
+
+		It("fails container initialization when YAML contains invalid numeric or mode settings", func() {
+			GetContainer().EnableScanning()
+			Expect(GetContainer().LoadConfigAt(map[string]any{
+				"olric": map[string]any{
+					"primary": map[string]any{
+						"mode": "client",
+						"port": -1,
+					},
+				},
+			}, "rays.cache.l2")).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
 		})
 	})
 })

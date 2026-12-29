@@ -137,4 +137,84 @@ var _ = Describe("Olric L2 Integration", func() {
 		Expect(pubPS.Publish(ctx, topic, messaging.NewMessage("", []byte("users")))).NotTo(HaveOccurred())
 		Eventually(got, 2*time.Second).Should(Receive(Equal("users")))
 	})
+
+	It("releases the listening address when an embedded node finishes starting after startTimeout", func() {
+		ctx := context.Background()
+		bindPort := reserveFreePort(ctx)
+		mlPort := reserveFreePort(ctx)
+
+		cfg := olricconfig.New("local")
+		cfg.BindAddr = "127.0.0.1"
+		cfg.BindPort = bindPort
+		cfg.MemberlistConfig.BindAddr = "127.0.0.1"
+		cfg.MemberlistConfig.BindPort = mlPort
+		cfg.MemberlistConfig.AdvertisePort = mlPort
+		cfg.LogLevel = "ERROR"
+
+		// Force an immediate startup timeout while Olric initializes asynchronously.
+		_, err := olricdriver.NewEmbeddedStore(
+			"integration-timeout",
+			cfg,
+			"rays-timeout",
+			"",
+			time.Nanosecond,
+			5*time.Second,
+		)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("timed out"))
+
+		// The address must be immediately bindable again once the constructor returns.
+		var lc net.ListenConfig
+		ln, listenErr := lc.Listen(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(bindPort)))
+		Expect(listenErr).NotTo(HaveOccurred())
+		Expect(ln.Close()).NotTo(HaveOccurred())
+	})
+
+	It("keeps generation metadata intact after data idle expiry so cleared longer-lived entries stay unreachable", func() {
+		ctx := context.Background()
+		bindPort := reserveFreePort(ctx)
+		mlPort := reserveFreePort(ctx)
+
+		cfg := olricconfig.New("local")
+		cfg.BindAddr = "127.0.0.1"
+		cfg.BindPort = bindPort
+		cfg.MemberlistConfig.BindAddr = "127.0.0.1"
+		cfg.MemberlistConfig.BindPort = mlPort
+		cfg.MemberlistConfig.AdvertisePort = mlPort
+		cfg.LogLevel = "ERROR"
+		cfg.DMaps.MaxIdleDuration = 100 * time.Millisecond
+		cfg.DMaps.Custom = map[string]olricconfig.DMap{
+			"rays-iso-meta": {
+				MaxIdleDuration: 0,
+				TTLDuration:     0,
+				MaxKeys:         0,
+				MaxInuse:        0,
+				EvictionPolicy:  "NONE",
+			},
+		}
+
+		store, err := olricdriver.NewEmbeddedStore(
+			"integration-iso",
+			cfg,
+			"rays-iso-data",
+			"rays-iso-meta",
+			10*time.Second,
+			5*time.Second,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { Expect(store.Close()).NotTo(HaveOccurred()) }()
+
+		// Store a long-lived entry under generation 0, then bump generation (Clear).
+		Expect(store.Set(ctx, "ns:g0:k1", []byte("stale"), time.Hour)).NotTo(HaveOccurred())
+		gen, err := store.BumpGeneration(ctx, "ns:gen")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gen).To(Equal(uint64(1)))
+
+		// Wait beyond the data DMap's MaxIdleDuration; metadata DMap must NOT expire the generation counter.
+		time.Sleep(200 * time.Millisecond)
+
+		genAfter, err := store.GetGeneration(ctx, "ns:gen")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(genAfter).To(Equal(uint64(1)))
+	})
 })

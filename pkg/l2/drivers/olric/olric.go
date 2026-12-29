@@ -106,7 +106,7 @@ func (a clientAdapter) NewPubSub(options ...olriclib.PubSubOption) (olricPubSubC
 	if err != nil {
 		return nil, err
 	}
-	return pubSubAdapter{ps: ps}, nil
+	return ps, nil
 }
 
 //nolint:wrapcheck // Internal adapter preserves raw Olric errors for wrapping by Store.Close
@@ -130,10 +130,11 @@ var (
 		return olriclib.NewClusterClient(addrs, opts...)
 	}
 
+	createEmbeddedDB = olriclib.New
+
 	newEmbeddedNode = func(cfg *olricconfig.Config) (*olricEmbeddedNode, error) {
-		db, err := olriclib.New(cfg)
+		db, err := createEmbeddedDB(cfg)
 		if err != nil {
-			//nolint:wrapcheck // Wrapped by NewEmbeddedStore with store context
 			return nil, err
 		}
 		return wrapEmbeddedNode(db, net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.BindPort))), nil
@@ -205,6 +206,10 @@ func NewEmbeddedStore(
 		shutdownTimeout = defaultShutdownTimeout
 	}
 	name := driverName + ":" + instance
+	dataName, metaName := resolveDMapNames(dmapName, metaDMapName)
+	if validErr := validateEmbeddedDMapConfig(cfg, dataName, metaName, name); validErr != nil {
+		return nil, validErr
+	}
 
 	startedCh := make(chan struct{})
 	var startedOnce sync.Once
@@ -240,12 +245,12 @@ func NewEmbeddedStore(
 		}
 		return nil, NewCacheWrappedError(CacheL2ErrorName, startErr, "store", name)
 	case <-timer.C:
-		shutdownNode(node, shutdownTimeout)
+		cleanupTimedOutStart(node, startedCh, startErrCh, shutdownTimeout)
 		return nil, NewCacheError(CacheL2ErrorName, "timed out waiting for olric embedded node to start", "store", name)
 	}
 
 	cl := node.newEmbeddedClient()
-	store, buildErr := newStoreFromInternalClient(name, cl, node, dmapName, metaDMapName, node.localAddr, shutdownTimeout)
+	store, buildErr := newStoreFromInternalClient(name, cl, node, dataName, metaName, node.localAddr, shutdownTimeout)
 	if buildErr != nil {
 		shutdownNode(node, shutdownTimeout)
 		return nil, buildErr
@@ -265,6 +270,72 @@ func NewStoreWithClient(instance string, client olriclib.Client, dmapName, metaD
 	return newStoreFromInternalClient(name, clientAdapter{client: client}, nil, dmapName, metaDMapName, "", defaultShutdownTimeout)
 }
 
+func resolveDMapNames(dmapName, metaDMapName string) (dataName, metaName string) {
+	dataName = strings.TrimSpace(dmapName)
+	if dataName == "" {
+		dataName = defaultDMap
+	}
+	metaName = strings.TrimSpace(metaDMapName)
+	if metaName == "" {
+		metaName = dataName
+	}
+	return dataName, metaName
+}
+
+func effectiveDMapConfig(dmaps *olricconfig.DMaps, name string) olricconfig.DMap {
+	if dmaps == nil {
+		return olricconfig.DMap{}
+	}
+	eff := olricconfig.DMap{
+		MaxIdleDuration: dmaps.MaxIdleDuration,
+		TTLDuration:     dmaps.TTLDuration,
+		MaxKeys:         dmaps.MaxKeys,
+		MaxInuse:        dmaps.MaxInuse,
+		EvictionPolicy:  dmaps.EvictionPolicy,
+	}
+	if custom, ok := dmaps.Custom[name]; ok {
+		eff.MaxIdleDuration = custom.MaxIdleDuration
+		eff.TTLDuration = custom.TTLDuration
+		eff.MaxKeys = custom.MaxKeys
+		eff.MaxInuse = custom.MaxInuse
+		eff.EvictionPolicy = custom.EvictionPolicy
+	}
+	return eff
+}
+
+func validateEmbeddedDMapConfig(cfg *olricconfig.Config, dataDMap, metaDMap, storeName string) Error {
+	dataEff := effectiveDMapConfig(cfg.DMaps, dataDMap)
+	if dataEff.TTLDuration > 0 {
+		return NewCacheError(
+			CacheConfigErrorName,
+			"olric embedded data DMap must not set a default TTLDuration so Set(..., 0) preserves no-expiration semantics",
+			"store", storeName,
+			"dmap", dataDMap,
+			"ttlDuration", dataEff.TTLDuration,
+		)
+	}
+
+	metaEff := effectiveDMapConfig(cfg.DMaps, metaDMap)
+	if metaEff.TTLDuration > 0 || metaEff.MaxIdleDuration > 0 {
+		return NewCacheError(
+			CacheConfigErrorName,
+			"olric embedded metadata DMap must disable TTLDuration and MaxIdleDuration so generation counters never expire",
+			"store", storeName,
+			"metaDmap", metaDMap,
+		)
+	}
+	evictionPolicy := strings.ToUpper(strings.TrimSpace(string(metaEff.EvictionPolicy)))
+	if metaEff.MaxKeys > 0 || metaEff.MaxInuse > 0 || (evictionPolicy != "" && evictionPolicy != "NONE") {
+		return NewCacheError(
+			CacheConfigErrorName,
+			"olric embedded metadata DMap must disable eviction (EvictionPolicy, MaxKeys, MaxInuse) so generation counters are never evicted",
+			"store", storeName,
+			"metaDmap", metaDMap,
+		)
+	}
+	return nil
+}
+
 func newStoreFromInternalClient(
 	name string,
 	cl olricClient,
@@ -272,14 +343,7 @@ func newStoreFromInternalClient(
 	dmapName, metaDMapName, pubSubAddr string,
 	shutdownTimeout time.Duration,
 ) (*Store, Error) {
-	dataName := strings.TrimSpace(dmapName)
-	if dataName == "" {
-		dataName = defaultDMap
-	}
-	metaName := strings.TrimSpace(metaDMapName)
-	if metaName == "" {
-		metaName = dataName
-	}
+	dataName, metaName := resolveDMapNames(dmapName, metaDMapName)
 
 	dataDM, err := cl.NewDMap(dataName)
 	if err != nil {
@@ -324,6 +388,41 @@ func shutdownNode(node *olricEmbeddedNode, timeout time.Duration) {
 	defer cancel()
 	//nolint:errcheck // Best-effort shutdown during startup failure cleanup
 	_ = node.shutdown(ctx)
+}
+
+func waitForStartExit(startErrCh <-chan error, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-startErrCh: //nolint:errcheck // Caller already timed out; only waiting for Start goroutine exit
+	case <-timer.C:
+	}
+}
+
+func cleanupTimedOutStart(
+	node *olricEmbeddedNode,
+	startedCh <-chan struct{},
+	startErrCh <-chan error,
+	timeout time.Duration,
+) {
+	if timeout <= 0 {
+		timeout = defaultShutdownTimeout
+	}
+	waitTimer := time.NewTimer(timeout)
+	defer waitTimer.Stop()
+	select {
+	case <-startedCh:
+		// Node finished starting after timeout; Shutdown can now close its initialized listener cleanly.
+		shutdownNode(node, timeout)
+		waitForStartExit(startErrCh, timeout)
+	case <-startErrCh: //nolint:errcheck // Caller already timed out; Start exited and still requires Shutdown cleanup
+		// Start already exited; still run Shutdown per Olric's Start() contract.
+		shutdownNode(node, timeout)
+	case <-waitTimer.C:
+		// Start remained blocked past timeout; trigger Shutdown to abort any stuck join or listener.
+		shutdownNode(node, timeout)
+		waitForStartExit(startErrCh, timeout)
+	}
 }
 
 func (s *Store) now() time.Time {
@@ -585,7 +684,7 @@ func (e *olricStoreEngine) Store(instance string) (L2Store, Error) {
 		instance = defaultInstance
 	}
 	cfg := e.props.configFor(instance)
-	mode, err := cfg.resolvedMode()
+	mode, err := cfg.validate()
 	if err != nil {
 		return nil, err
 	}
@@ -611,8 +710,8 @@ func (e *olricStoreEngine) Store(instance string) (L2Store, Error) {
 			embCfg,
 			cfg.resolvedDMap(),
 			cfg.resolvedMetaDMap(),
-			cfg.startTimeout,
-			cfg.shutdownTimeout,
+			cfg.resolvedStartTimeout(),
+			cfg.resolvedShutdownTimeout(),
 		)
 	}
 
@@ -646,15 +745,18 @@ type OlricAutoConfig struct {
 
 var _, _ = any(&OlricAutoConfig{}).(Stereotype)
 
-// Olric registers the qualified `olric` [L2StoreEngine].
+// Olric registers the qualified `olric` [L2StoreEngine] after validating configured instances.
 func (a *OlricAutoConfig) Olric(_ struct {
 	Qualifier `Name:"olric"`
 },
-) L2StoreEngine {
+) (L2StoreEngine, Error) {
+	if err := a.props.validate(); err != nil {
+		return nil, err
+	}
 	return &olricStoreEngine{
 		props:            a.props,
 		override:         a.override,
 		embeddedOverride: a.embeddedOverride,
 		tlsProvider:      a.tlsProvider,
-	}
+	}, nil
 }
