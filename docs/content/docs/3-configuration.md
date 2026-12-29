@@ -106,7 +106,7 @@ Because Go pointers, slices, and maps stored in L1 share memory with callers, `c
 
 - **TTL (`ttl`)**: Absolute lifetime from write time.
 - **TTI (`tti`)**: Sliding idle timeout refreshed on every L1 hit. When both `TTL > 0` and `TTI > 0`, the refreshed idle deadline is strictly capped at the absolute TTL deadline so entries cannot live forever under continuous reads.
-- **TTL Jitter (`ttlJitter`)**: Randomizes effective TTL both up and down by `±ttlJitter * ttl` (range `[0, 1]`, e.g., `0.5` yields ~`0.5x`–`1.5x` of the configured TTL) to avoid synchronized expiration storms. When backfilling from L2, the final L1 expiry is clamped to the remaining L2 TTL whenever the backend reports one (Redis and Valkey report remaining TTL; Memcached does not, so values backfilled from Memcached use the configured L1 TTL and can outlive L2).
+- **TTL Jitter (`ttlJitter`)**: Randomizes effective TTL both up and down by `±ttlJitter * ttl` (range `[0, 1]`, e.g., `0.5` yields ~`0.5x`–`1.5x` of the configured TTL) to avoid synchronized expiration storms. When backfilling from L2, the final L1 expiry is clamped to the remaining L2 TTL whenever the backend reports one (Redis, Valkey, and Olric report remaining TTL; Memcached does not, so values backfilled from Memcached use the configured L1 TTL and can outlive L2).
 - **Per-Operation Overrides**: `WithTTL(d)`, `WithTTI(d)`, `WithCost(n)`, `WithSkipL1()`, and `WithSkipL2()` can be passed to `Set`, `SetMany`, and `GetOrLoad`.
 
 ### Sharding & Cost Bounds

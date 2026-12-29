@@ -13,6 +13,7 @@
         { "type": "generic", "path": "pkg/l2/drivers/redis/go.mod" },
         { "type": "generic", "path": "pkg/l2/drivers/valkey/go.mod" },
         { "type": "generic", "path": "pkg/l2/drivers/memcache/go.mod" },
+        { "type": "generic", "path": "pkg/l2/drivers/olric/go.mod" },
         { "type": "generic", "path": "pkg/contrib/otel/go.mod" }
       ]
     }
