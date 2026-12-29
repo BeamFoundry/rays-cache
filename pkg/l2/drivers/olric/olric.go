@@ -305,13 +305,14 @@ func effectiveDMapConfig(dmaps *olricconfig.DMaps, name string) olricconfig.DMap
 
 func validateEmbeddedDMapConfig(cfg *olricconfig.Config, dataDMap, metaDMap, storeName string) Error {
 	dataEff := effectiveDMapConfig(cfg.DMaps, dataDMap)
-	if dataEff.TTLDuration > 0 {
+	if dataEff.TTLDuration > 0 || dataEff.MaxIdleDuration > 0 {
 		return NewCacheError(
 			CacheConfigErrorName,
-			"olric embedded data DMap must not set a default TTLDuration so Set(..., 0) preserves no-expiration semantics",
+			"olric embedded data DMap must disable TTLDuration and MaxIdleDuration so Set(..., 0) preserves no-expiration semantics",
 			"store", storeName,
 			"dmap", dataDMap,
 			"ttlDuration", dataEff.TTLDuration,
+			"maxIdleDuration", dataEff.MaxIdleDuration,
 		)
 	}
 

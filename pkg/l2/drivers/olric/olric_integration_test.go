@@ -143,6 +143,15 @@ var _ = Describe("Olric L2 Integration", func() {
 		bindPort := reserveFreePort(ctx)
 		mlPort := reserveFreePort(ctx)
 
+		// Synchronize readiness so NewEmbeddedStore's startTimeout deterministically fires
+		// before Started completes, then release Started so cleanupTimedOutStart shuts down
+		// the initialized listener.
+		startTimeout := 25 * time.Millisecond
+		startedEntered := make(chan struct{})
+		allowStarted := make(chan struct{})
+		testDone := make(chan struct{})
+		defer close(testDone)
+
 		cfg := olricconfig.New("local")
 		cfg.BindAddr = "127.0.0.1"
 		cfg.BindPort = bindPort
@@ -150,16 +159,37 @@ var _ = Describe("Olric L2 Integration", func() {
 		cfg.MemberlistConfig.BindPort = mlPort
 		cfg.MemberlistConfig.AdvertisePort = mlPort
 		cfg.LogLevel = "ERROR"
+		cfg.Started = func() {
+			close(startedEntered)
+			<-allowStarted
+		}
 
-		// Force an immediate startup timeout while Olric initializes asynchronously.
-		_, err := olricdriver.NewEmbeddedStore(
+		go func() {
+			select {
+			case <-startedEntered:
+			case <-testDone:
+				return
+			}
+			timer := time.NewTimer(startTimeout + 50*time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-testDone:
+			}
+			close(allowStarted)
+		}()
+
+		store, err := olricdriver.NewEmbeddedStore(
 			"integration-timeout",
 			cfg,
 			"rays-timeout",
 			"",
-			time.Nanosecond,
+			startTimeout,
 			5*time.Second,
 		)
+		if store != nil {
+			defer func() { Expect(store.Close()).NotTo(HaveOccurred()) }()
+		}
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("timed out"))
 
@@ -170,7 +200,7 @@ var _ = Describe("Olric L2 Integration", func() {
 		Expect(ln.Close()).NotTo(HaveOccurred())
 	})
 
-	It("keeps generation metadata intact after data idle expiry so cleared longer-lived entries stay unreachable", func() {
+	It("keeps generation metadata intact under data LRU eviction so cleared longer-lived entries stay unreachable", func() {
 		ctx := context.Background()
 		bindPort := reserveFreePort(ctx)
 		mlPort := reserveFreePort(ctx)
@@ -182,7 +212,8 @@ var _ = Describe("Olric L2 Integration", func() {
 		cfg.MemberlistConfig.BindPort = mlPort
 		cfg.MemberlistConfig.AdvertisePort = mlPort
 		cfg.LogLevel = "ERROR"
-		cfg.DMaps.MaxIdleDuration = 100 * time.Millisecond
+		cfg.DMaps.EvictionPolicy = olricconfig.LRUEviction
+		cfg.DMaps.MaxKeys = 2
 		cfg.DMaps.Custom = map[string]olricconfig.DMap{
 			"rays-iso-meta": {
 				MaxIdleDuration: 0,
@@ -210,8 +241,10 @@ var _ = Describe("Olric L2 Integration", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(gen).To(Equal(uint64(1)))
 
-		// Wait beyond the data DMap's MaxIdleDuration; metadata DMap must NOT expire the generation counter.
-		time.Sleep(200 * time.Millisecond)
+		// Write additional entries to apply LRU pressure on the data DMap; metadata DMap must keep the generation counter.
+		for i := range 10 {
+			Expect(store.Set(ctx, "ns:g1:k"+strconv.Itoa(i), []byte("fresh"), time.Hour)).NotTo(HaveOccurred())
+		}
 
 		genAfter, err := store.GetGeneration(ctx, "ns:gen")
 		Expect(err).NotTo(HaveOccurred())

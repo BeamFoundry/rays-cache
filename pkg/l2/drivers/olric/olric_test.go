@@ -1075,7 +1075,7 @@ var _ = Describe("Olric L2 Driver", func() {
 			Expect(err.Error()).To(ContainSubstring("timed out"))
 			Expect(delayedShutCalled).To(BeTrue())
 
-			// 4c. Validate embedded DMap config rejections (data default TTL, meta expiry/eviction) and Custom override acceptance.
+			// 4c. Validate embedded DMap config rejections (data default TTL/MaxIdleDuration, meta expiry/eviction) and Custom override acceptance.
 			Expect(effectiveDMapConfig(nil, "any")).To(Equal(olricconfig.DMap{}))
 
 			dataTTLCfg := olricconfig.New(envLocal)
@@ -1084,9 +1084,17 @@ var _ = Describe("Olric L2 Driver", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Name()).To(Equal(CacheConfigErrorName))
 
+			dataIdleCfg := olricconfig.New(envLocal)
+			dataIdleCfg.DMaps.MaxIdleDuration = time.Minute
+			_, err = NewEmbeddedStore("e-data-idle", dataIdleCfg, "data", "meta", time.Second, time.Second)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal(CacheConfigErrorName))
+
 			metaIdleCfg := olricconfig.New(envLocal)
-			metaIdleCfg.DMaps.MaxIdleDuration = time.Minute
-			_, err = NewEmbeddedStore("e-idle", metaIdleCfg, "data", "meta", time.Second, time.Second)
+			metaIdleCfg.DMaps.Custom = map[string]olricconfig.DMap{
+				"meta": {MaxIdleDuration: time.Minute},
+			}
+			_, err = NewEmbeddedStore("e-meta-idle", metaIdleCfg, "data", "meta", time.Second, time.Second)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Name()).To(Equal(CacheConfigErrorName))
 
@@ -1097,9 +1105,8 @@ var _ = Describe("Olric L2 Driver", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Name()).To(Equal(CacheConfigErrorName))
 
-			// Custom override on metaDmap disabling expiry/eviction passes validation even with global MaxIdleDuration + LRU!
+			// Custom override on metaDmap disabling eviction passes validation even with global LRU + MaxKeys!
 			isoCfg := olricconfig.New(envLocal)
-			isoCfg.DMaps.MaxIdleDuration = time.Minute
 			isoCfg.DMaps.EvictionPolicy = olricconfig.LRUEviction
 			isoCfg.DMaps.MaxKeys = 100
 			isoCfg.DMaps.Custom = map[string]olricconfig.DMap{
