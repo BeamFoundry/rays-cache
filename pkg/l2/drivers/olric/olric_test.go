@@ -1052,14 +1052,18 @@ var _ = Describe("Olric L2 Driver", func() {
 			delayedDone := make(chan struct{})
 			delayedShutCalled := false
 			timeoutHookCalled := false
+			hookFired := make(chan struct{})
 			origOnTimeout := onStartTimeout
-			onStartTimeout = func() { timeoutHookCalled = true }
+			onStartTimeout = func() {
+				timeoutHookCalled = true
+				close(hookFired)
+			}
 			defer func() { onStartTimeout = origOnTimeout }()
 
 			newEmbeddedNode = func(c *olricconfig.Config) (*olricEmbeddedNode, error) {
 				return &olricEmbeddedNode{
 					start: func() error {
-						time.Sleep(25 * time.Millisecond)
+						<-hookFired
 						c.Started()
 						<-delayedDone
 						return nil
