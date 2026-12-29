@@ -132,6 +132,8 @@ var (
 
 	createEmbeddedDB = olriclib.New
 
+	onStartTimeout func()
+
 	newEmbeddedNode = func(cfg *olricconfig.Config) (*olricEmbeddedNode, error) {
 		db, err := createEmbeddedDB(cfg)
 		if err != nil {
@@ -229,12 +231,12 @@ func NewEmbeddedStore(
 	}
 
 	startErrCh := make(chan error, 1)
+	timer := time.NewTimer(startTimeout)
+	defer timer.Stop()
+
 	go func() {
 		startErrCh <- node.start()
 	}()
-
-	timer := time.NewTimer(startTimeout)
-	defer timer.Stop()
 
 	select {
 	case <-startedCh:
@@ -245,6 +247,9 @@ func NewEmbeddedStore(
 		}
 		return nil, NewCacheWrappedError(CacheL2ErrorName, startErr, "store", name)
 	case <-timer.C:
+		if onStartTimeout != nil {
+			onStartTimeout()
+		}
 		cleanupTimedOutStart(node, startedCh, startErrCh, shutdownTimeout)
 		return nil, NewCacheError(CacheL2ErrorName, "timed out waiting for olric embedded node to start", "store", name)
 	}
@@ -305,7 +310,7 @@ func effectiveDMapConfig(dmaps *olricconfig.DMaps, name string) olricconfig.DMap
 
 func validateEmbeddedDMapConfig(cfg *olricconfig.Config, dataDMap, metaDMap, storeName string) Error {
 	dataEff := effectiveDMapConfig(cfg.DMaps, dataDMap)
-	if dataEff.TTLDuration > 0 || dataEff.MaxIdleDuration > 0 {
+	if dataEff.TTLDuration != 0 || dataEff.MaxIdleDuration != 0 {
 		return NewCacheError(
 			CacheConfigErrorName,
 			"olric embedded data DMap must disable TTLDuration and MaxIdleDuration so Set(..., 0) preserves no-expiration semantics",
@@ -317,7 +322,7 @@ func validateEmbeddedDMapConfig(cfg *olricconfig.Config, dataDMap, metaDMap, sto
 	}
 
 	metaEff := effectiveDMapConfig(cfg.DMaps, metaDMap)
-	if metaEff.TTLDuration > 0 || metaEff.MaxIdleDuration > 0 {
+	if metaEff.TTLDuration != 0 || metaEff.MaxIdleDuration != 0 {
 		return NewCacheError(
 			CacheConfigErrorName,
 			"olric embedded metadata DMap must disable TTLDuration and MaxIdleDuration so generation counters never expire",

@@ -1051,6 +1051,11 @@ var _ = Describe("Olric L2 Driver", func() {
 			// 4b. Delayed startup fires Started after timeout -> cleanup waits for Started, shuts down, and awaits exit.
 			delayedDone := make(chan struct{})
 			delayedShutCalled := false
+			timeoutHookCalled := false
+			origOnTimeout := onStartTimeout
+			onStartTimeout = func() { timeoutHookCalled = true }
+			defer func() { onStartTimeout = origOnTimeout }()
+
 			newEmbeddedNode = func(c *olricconfig.Config) (*olricEmbeddedNode, error) {
 				return &olricEmbeddedNode{
 					start: func() error {
@@ -1074,13 +1079,21 @@ var _ = Describe("Olric L2 Driver", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("timed out"))
 			Expect(delayedShutCalled).To(BeTrue())
+			Expect(timeoutHookCalled).To(BeTrue())
+			onStartTimeout = nil
 
-			// 4c. Validate embedded DMap config rejections (data default TTL/MaxIdleDuration, meta expiry/eviction) and Custom override acceptance.
+			// 4c. Validate embedded DMap config rejections (positive & negative TTL/MaxIdleDuration, meta expiry/eviction) and Custom override acceptance.
 			Expect(effectiveDMapConfig(nil, "any")).To(Equal(olricconfig.DMap{}))
 
 			dataTTLCfg := olricconfig.New(envLocal)
 			dataTTLCfg.DMaps.TTLDuration = time.Minute
 			_, err = NewEmbeddedStore("e-ttl", dataTTLCfg, "data", "meta", time.Second, time.Second)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal(CacheConfigErrorName))
+
+			negDataTTLCfg := olricconfig.New(envLocal)
+			negDataTTLCfg.DMaps.TTLDuration = -time.Second
+			_, err = NewEmbeddedStore("e-neg-ttl", negDataTTLCfg, "data", "meta", time.Second, time.Second)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Name()).To(Equal(CacheConfigErrorName))
 
@@ -1090,11 +1103,35 @@ var _ = Describe("Olric L2 Driver", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Name()).To(Equal(CacheConfigErrorName))
 
+			negDataIdleCfg := olricconfig.New(envLocal)
+			negDataIdleCfg.DMaps.Custom = map[string]olricconfig.DMap{
+				"data": {MaxIdleDuration: -time.Second},
+			}
+			_, err = NewEmbeddedStore("e-neg-data-idle", negDataIdleCfg, "data", "meta", time.Second, time.Second)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal(CacheConfigErrorName))
+
 			metaIdleCfg := olricconfig.New(envLocal)
 			metaIdleCfg.DMaps.Custom = map[string]olricconfig.DMap{
 				"meta": {MaxIdleDuration: time.Minute},
 			}
 			_, err = NewEmbeddedStore("e-meta-idle", metaIdleCfg, "data", "meta", time.Second, time.Second)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal(CacheConfigErrorName))
+
+			negMetaTTLCfg := olricconfig.New(envLocal)
+			negMetaTTLCfg.DMaps.Custom = map[string]olricconfig.DMap{
+				"meta": {TTLDuration: -time.Second},
+			}
+			_, err = NewEmbeddedStore("e-neg-meta-ttl", negMetaTTLCfg, "data", "meta", time.Second, time.Second)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal(CacheConfigErrorName))
+
+			negMetaIdleCfg := olricconfig.New(envLocal)
+			negMetaIdleCfg.DMaps.Custom = map[string]olricconfig.DMap{
+				"meta": {MaxIdleDuration: -time.Second},
+			}
+			_, err = NewEmbeddedStore("e-neg-meta-idle", negMetaIdleCfg, "data", "meta", time.Second, time.Second)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Name()).To(Equal(CacheConfigErrorName))
 

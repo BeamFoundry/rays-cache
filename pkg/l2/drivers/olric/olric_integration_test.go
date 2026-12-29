@@ -1,6 +1,6 @@
 //go:build integration
 
-package olric_test
+package olric
 
 import (
 	"context"
@@ -8,13 +8,13 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	olricconfig "github.com/olric-data/olric/config"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	olricdriver "github.com/BeamFoundry/rays-cache/pkg/l2/drivers/olric"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 	"github.com/BeamFoundry/rays/pkg/messaging"
 )
@@ -31,7 +31,7 @@ var _ = Describe("Olric L2 Integration", func() {
 	It("round-trips values, TTL, batch ops, oversized keys, generations, and native Pub/Sub in embedded and cluster modes", func() {
 		ctx := context.Background()
 		addr := os.Getenv("OLRIC_ADDR")
-		var embeddedStore *olricdriver.Store
+		var embeddedStore *Store
 
 		if addr == "" {
 			bindPort := reserveFreePort(ctx)
@@ -45,7 +45,7 @@ var _ = Describe("Olric L2 Integration", func() {
 			cfg.LogLevel = "ERROR"
 
 			var err Error
-			embeddedStore, err = olricdriver.NewEmbeddedStore(
+			embeddedStore, err = NewEmbeddedStore(
 				"integration-embedded",
 				cfg,
 				"rays-itest",
@@ -59,7 +59,7 @@ var _ = Describe("Olric L2 Integration", func() {
 			addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(bindPort))
 		}
 
-		clusterStore, err := olricdriver.NewClusterStore(
+		clusterStore, err := NewClusterStore(
 			"integration-cluster",
 			[]string{addr},
 			"rays-itest",
@@ -143,14 +143,18 @@ var _ = Describe("Olric L2 Integration", func() {
 		bindPort := reserveFreePort(ctx)
 		mlPort := reserveFreePort(ctx)
 
-		// Synchronize readiness so NewEmbeddedStore's startTimeout deterministically fires
-		// before Started completes, then release Started so cleanupTimedOutStart shuts down
-		// the initialized listener.
-		startTimeout := 25 * time.Millisecond
-		startedEntered := make(chan struct{})
+		// Gate Started until NewEmbeddedStore explicitly observes its timeout via onStartTimeout,
+		// so readiness can never beat the timeout regardless of goroutine scheduling.
 		allowStarted := make(chan struct{})
-		testDone := make(chan struct{})
-		defer close(testDone)
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() { close(allowStarted) })
+		}
+		defer release()
+
+		origOnTimeout := onStartTimeout
+		onStartTimeout = release
+		defer func() { onStartTimeout = origOnTimeout }()
 
 		cfg := olricconfig.New("local")
 		cfg.BindAddr = "127.0.0.1"
@@ -160,31 +164,15 @@ var _ = Describe("Olric L2 Integration", func() {
 		cfg.MemberlistConfig.AdvertisePort = mlPort
 		cfg.LogLevel = "ERROR"
 		cfg.Started = func() {
-			close(startedEntered)
 			<-allowStarted
 		}
 
-		go func() {
-			select {
-			case <-startedEntered:
-			case <-testDone:
-				return
-			}
-			timer := time.NewTimer(startTimeout + 50*time.Millisecond)
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-			case <-testDone:
-			}
-			close(allowStarted)
-		}()
-
-		store, err := olricdriver.NewEmbeddedStore(
+		store, err := NewEmbeddedStore(
 			"integration-timeout",
 			cfg,
 			"rays-timeout",
 			"",
-			startTimeout,
+			25*time.Millisecond,
 			5*time.Second,
 		)
 		if store != nil {
@@ -212,6 +200,8 @@ var _ = Describe("Olric L2 Integration", func() {
 		cfg.MemberlistConfig.BindPort = mlPort
 		cfg.MemberlistConfig.AdvertisePort = mlPort
 		cfg.LogLevel = "ERROR"
+		// Use a single partition so all writes land on the same partition and trigger MaxKeys LRU eviction.
+		cfg.PartitionCount = 1
 		cfg.DMaps.EvictionPolicy = olricconfig.LRUEviction
 		cfg.DMaps.MaxKeys = 2
 		cfg.DMaps.Custom = map[string]olricconfig.DMap{
@@ -224,7 +214,7 @@ var _ = Describe("Olric L2 Integration", func() {
 			},
 		}
 
-		store, err := olricdriver.NewEmbeddedStore(
+		store, err := NewEmbeddedStore(
 			"integration-iso",
 			cfg,
 			"rays-iso-data",
@@ -241,11 +231,26 @@ var _ = Describe("Olric L2 Integration", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(gen).To(Equal(uint64(1)))
 
-		// Write additional entries to apply LRU pressure on the data DMap; metadata DMap must keep the generation counter.
+		// Write enough entries to the single partition to force LRU eviction in the data DMap.
+		keys := make([]string, 0, 10)
 		for i := range 10 {
-			Expect(store.Set(ctx, "ns:g1:k"+strconv.Itoa(i), []byte("fresh"), time.Hour)).NotTo(HaveOccurred())
+			k := "ns:g1:k" + strconv.Itoa(i)
+			keys = append(keys, k)
+			Expect(store.Set(ctx, k, []byte("fresh"), time.Hour)).NotTo(HaveOccurred())
 		}
 
+		// Confirm LRU eviction actually evicted at least one data entry.
+		presentCount := 0
+		for _, k := range keys {
+			opt, getErr := store.Get(ctx, k)
+			Expect(getErr).NotTo(HaveOccurred())
+			if opt.IsPresent() {
+				presentCount++
+			}
+		}
+		Expect(presentCount).To(BeNumerically("<", len(keys)))
+
+		// Metadata DMap must retain the bumped generation counter without eviction.
 		genAfter, err := store.GetGeneration(ctx, "ns:gen")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(genAfter).To(Equal(uint64(1)))
