@@ -115,11 +115,12 @@ mgr := GetBeamDefaultInstance[CacheManager]()
 
 ## Running Optional L2 Driver Integration Tests
 
-The Redis, Valkey, and Memcached driver modules include `-tags=integration` specs that skip cleanly when no server address environment variable is set:
+The Redis, Valkey, Memcached, and Olric driver modules include `-tags=integration` specs. Redis, Valkey, and Memcached skip cleanly when no server address environment variable is set; Olric spins up an ephemeral in-process Olric node automatically when `OLRIC_ADDR` is unset (testing embedded mode, cluster-client mode, and native Pub/Sub without Docker), or targets an external server when `OLRIC_ADDR` is provided:
 
 ```bash
 # Run against local services from each driver's module directory (or skip when env vars are unset):
 (cd pkg/l2/drivers/redis    && REDIS_ADDR=127.0.0.1:6379      GOWORK=off go test -race -tags=integration ./...)
 (cd pkg/l2/drivers/valkey   && VALKEY_ADDR=127.0.0.1:6379     GOWORK=off go test -race -tags=integration ./...)
 (cd pkg/l2/drivers/memcache && MEMCACHE_ADDR=127.0.0.1:11211  GOWORK=off go test -race -tags=integration ./...)
+(cd pkg/l2/drivers/olric    &&                                GOWORK=off go test -race -tags=integration ./...)
 ```

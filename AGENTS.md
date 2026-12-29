@@ -38,9 +38,10 @@ This guide summarizes the architecture, conventions, APIs, configuration, and qu
 | `pkg/l2/drivers/redis` *(sub-module)* | `go-redis/v9` `L2Store` + `L2StoreEngine` (`Qualifier:"redis"`), `RedisConfigOverride`, `RedisTLSConfigProvider` |
 | `pkg/l2/drivers/valkey` *(sub-module)* | `valkey-go` `L2Store` + `L2StoreEngine` (`Qualifier:"valkey"`), `ValkeyConfigOverride`, `ValkeyTLSConfigProvider` |
 | `pkg/l2/drivers/memcache` *(sub-module)* | `gomemcache` `L2Store` + `L2StoreEngine` (`Qualifier:"memcache"`), `MemcacheConfigOverride` |
+| `pkg/l2/drivers/olric` *(sub-module)* | `olric-data/olric` `L2Store` + `L2StoreEngine` (`Qualifier:"olric"`), client & embedded modes, `NativePubSubProvider`, `OlricConfigOverride`, `OlricEmbeddedConfigOverride`, `OlricTLSConfigProvider` |
 | `pkg/contrib/otel` *(sub-module)* | `OtelCacheEventListener` recording OpenTelemetry counters (`rays.cache.*`) and span events |
 
-> **Sub-module dependency rule**: All 4 sub-modules independently declare `github.com/BeamFoundry/rays-cache <version> // x-release-please-version` alongside a local parent `replace` (`=> ../../..` for `pkg/contrib/otel`, `=> ../../../..` for `pkg/l2/drivers/*`, matching `rays-fiber`) so local builds, `GOWORK=off` checks, and CI always evaluate submodules against the local parent checkout without needing a `go.work` file (Go ignores `replace` when external consumers require the sub-module).
+> **Sub-module dependency rule**: All 5 sub-modules independently declare `github.com/BeamFoundry/rays-cache <version> // x-release-please-version` alongside a local parent `replace` (`=> ../../..` for `pkg/contrib/otel`, `=> ../../../..` for `pkg/l2/drivers/*`, matching `rays-fiber`) so local builds, `GOWORK=off` checks, and CI always evaluate submodules against the local parent checkout without needing a `go.work` file (Go ignores `replace` when external consumers require the sub-module).
 
 ---
 
@@ -141,6 +142,7 @@ Custom policies:
 - **Redis (`pkg/l2/drivers/redis`)**: `rays.cache.l2.redis.<instance>` (`host`, `port`, `addrs`, `masterName`, `username`, `password`, `clientName`, `db`, `poolSize`, `dialTimeout`, `readTimeout`, `writeTimeout`). Implements `L2StoreEngine` (`Qualifier:"redis"`) and `NativePubSubProvider` (native `PUBLISH`/`SUBSCRIBE` `messaging.PubSub` reusing the store's client). Supports `RedisConfigOverride` and `RedisTLSConfigProvider` Beams. Uses per-key pipelined `DEL` for cluster safety and treats PTTL `-2` / `0` as expired misses.
 - **Valkey (`pkg/l2/drivers/valkey`)**: `rays.cache.l2.valkey.<instance>` (`host`, `port`, `addrs`, `username`, `password`, `clientName`, `db`). Implements `L2StoreEngine` (`Qualifier:"valkey"`) and `NativePubSubProvider` (native `PUBLISH`/`SUBSCRIBE` `messaging.PubSub` reusing the store's client via `Dedicate()` + `SetPubSubHooks`). Supports `ValkeyConfigOverride` and `ValkeyTLSConfigProvider` Beams. Normalizes positive sub-millisecond TTLs to `1ms` for `PX`.
 - **Memcached (`pkg/l2/drivers/memcache`)**: `rays.cache.l2.memcache.<instance>` (`host`, `port`, `servers`, `timeout`, `maxIdleConns`). Implements `L2StoreEngine` (`Qualifier:"memcache"`). Supports `MemcacheConfigOverride`. Deterministically hashes unsafe or `>250`-byte keys, converts `>30d` TTLs to Unix timestamps, and seeds missing generation records with random 60-bit non-zero seeds via atomic `Add`.
+- **Olric (`pkg/l2/drivers/olric`)**: `rays.cache.l2.olric.<instance>` supporting both `mode: client` (default: `host`, `port`, `addrs`, `dmap`, `metaDmap`, `password`, `dialTimeout`, `readTimeout`, `writeTimeout`, `poolSize`, `minIdleConns`, `maxRetries`, `routingTableFetchInterval`) and `mode: embedded` (`environment`, `configFile`, `bindAddr`, `bindPort`, `memberlistBindAddr`, `memberlistBindPort`, `peers`, `replicaCount`, `partitionCount`, `logLevel`, `startTimeout`, `shutdownTimeout`). Implements `L2StoreEngine` (`Qualifier:"olric"`) and `NativePubSubProvider` (Olric cluster-wide `PUBLISH`/`SUBSCRIBE` `messaging.PubSub`, pinning to local node in embedded mode). Supports `OlricConfigOverride`, `OlricEmbeddedConfigOverride`, and `OlricTLSConfigProvider` Beams. Deterministically hashes empty, `>255`-byte, or prefix-colliding keys (`ol:sha256:<hex>`), clamps positive sub-millisecond TTLs to `1ms`, and converts Olric Unix-ms expiry timestamps into remaining TTLs.
 - **OpenTelemetry (`pkg/contrib/otel`)**: Reads `rays.cache.otel.{withoutMetrics,withoutTraces}`. Records `rays.cache.{hits,misses,sets,evictions,deletes,clears,l2.errors}` counters and attaches span events to recording spans (falling back to short spans for non-recording contexts).
 
 ---
@@ -173,7 +175,7 @@ Designed to be embedded by `rays-orm` and `rays-data-mongo`:
 
 - `InvalidationBus` (`Publish` / `Subscribe` / `Close`) broadcasts local writes/deletes/clears (and optionally evictions/expirations) across instances.
 - `cache.MessagingInvalidationBus` implements `InvalidationBus` on top of any `rays/pkg/messaging.PubSub` using `messaging.WithBroadcast()`, `messaging.WithSubscriberID(instanceID)`, and `messaging.DefaultMarshaler()` (JSON), dropping malformed payloads with a warning log and closing its own subscriptions without closing borrowed broker clients.
-- L2 drivers with native pub/sub (Redis, Valkey, and future Olric) implement optional `NativePubSubProvider` (`PubSub() messaging.PubSub`) returning a broadcast-only `messaging.PubSub` (rejecting `WithConsumerGroup`).
+- L2 drivers with native pub/sub (Redis, Valkey, and Olric) implement optional `NativePubSubProvider` (`PubSub() messaging.PubSub`) returning a broadcast-only `messaging.PubSub` (rejecting `WithConsumerGroup`).
 - `DefaultCacheManager.ResolveInvalidationBus` resolves buses per cache according to `invalidation.mode`:
   - `AUTO` *(default)*: custom `InvalidationBus` Beam → L2 `NativePubSubProvider` (skipped for `L1Only` caches) → Rays `messaging.MessagingProvider` (`invalidation.broker`, default `"default"`) → disabled if none.
   - `NATIVE`: requires an attached `L2Store` implementing `NativePubSubProvider` (fails fast with `CacheConfigError` on Memcached or `L1Only`).
@@ -187,18 +189,19 @@ Designed to be embedded by `rays-orm` and `rays-data-mongo`:
 ## 9. Quality Gates & Developer Commands
 
 All changes **must** satisfy:
-- **Exact 100.0% statement coverage** across root and all 4 sub-modules (`scripts/check-coverage.awk`).
+- **Exact 100.0% statement coverage** across root and all 5 sub-modules (`scripts/check-coverage.awk`).
 - **0 `golangci-lint` issues** (`.golangci.yml`, including `fieldalignment`, `gocritic`, `revive`, `gosec`, `errcheck`, `exhaustive`, `ginkgolinter`).
-- **Clean `GOWORK=off` module & build checks** across all 5 Go modules.
+- **Clean `GOWORK=off` module & build checks** across all 6 Go modules.
 
 ```bash
-make pre-commit       # go fmt + go fix across all 5 modules
+make pre-commit       # go fmt + go fix across all 6 modules
 make check            # vet, fmt-check, fix-check, mod-check (GOWORK=off), lint, test (100% coverage + -race)
-make build-check      # standalone GOWORK=off build across all 5 modules
+make build-check      # standalone GOWORK=off build across all 6 modules
 make clean            # remove coverage artifacts
 
-# Optional integration tests against local Redis / Valkey / Memcached:
+# Optional integration tests against local Redis / Valkey / Memcached / Olric:
 (cd pkg/l2/drivers/redis && go test -race -tags=integration ./...)
 (cd pkg/l2/drivers/valkey && go test -race -tags=integration ./...)
 (cd pkg/l2/drivers/memcache && go test -race -tags=integration ./...)
+(cd pkg/l2/drivers/olric && go test -race -tags=integration ./...)
 ```

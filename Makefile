@@ -12,7 +12,7 @@ GOVULNCHECK_VERSION ?= v1.11.0
 GOVULNCHECK         ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 COVERPROFILE        ?= coverprofile.out
 GOWORK_STANDALONE   ?= off
-SUBMODULES          := pkg/l2/drivers/redis pkg/l2/drivers/valkey pkg/l2/drivers/memcache pkg/contrib/otel
+SUBMODULES          := pkg/l2/drivers/redis pkg/l2/drivers/valkey pkg/l2/drivers/memcache pkg/l2/drivers/olric pkg/contrib/otel
 MAKE_CMD            := $(MAKE)
 ROOT_DIR            := $(CURDIR)
 

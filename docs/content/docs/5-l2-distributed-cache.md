@@ -167,6 +167,76 @@ rays:
 
 ---
 
+## Olric (`pkg/l2/drivers/olric`)
+
+Backed by `github.com/olric-data/olric` — supports both **client-server mode** (`ClusterClient` connecting to an external Olric cluster) and **embedded member mode** (an in-process Olric cluster member coordinated via HashiCorp Memberlist, requiring no external cache server).
+
+```bash
+go get github.com/BeamFoundry/rays-cache/pkg/l2/drivers/olric
+```
+
+```go
+import _ "github.com/BeamFoundry/rays-cache/pkg/l2/drivers/olric"
+```
+
+```yaml
+rays:
+  cache:
+    l2:
+      olric:
+        primary:
+          mode: client             # "client" (default) or "embedded"
+          host: 127.0.0.1
+          port: 3320
+          dmap: "rays-cache"       # DMap name for cache entries (default: "rays-cache")
+          metaDmap: ""             # Optional separate DMap for generation counters (defaults to dmap)
+          password: ""
+          dialTimeout: 5s
+          readTimeout: 3s
+          writeTimeout: 3s
+          poolSize: 20
+          minIdleConns: 2
+          maxRetries: 3
+          routingTableFetchInterval: 1m
+        cluster:
+          mode: client
+          addrs:
+            - "10.0.0.1:3320"
+            - "10.0.0.2:3320"
+          dmap: "rays-cache"
+          metaDmap: "rays-cache-meta"
+        embedded:
+          mode: embedded
+          environment: local       # "local" (default), "lan", or "wan"
+          bindAddr: "127.0.0.1"
+          bindPort: 3320
+          memberlistBindAddr: "127.0.0.1"
+          memberlistBindPort: 3322
+          peers:
+            - "10.0.0.2:3322"
+          replicaCount: 2
+          partitionCount: 271
+          logLevel: "WARN"
+          startTimeout: 10s
+          shutdownTimeout: 5s
+          configFile: ""           # Optional path to a native Olric YAML config file
+          dmap: "rays-cache"
+```
+
+### Customization Hooks
+Implement any of these interfaces as a Rays Beam to customize client options, embedded node configuration, or TLS per instance:
+- `olric.OlricConfigOverride`: `OlricConfigOverride(instance string, options *olricconfig.Client)`
+- `olric.OlricEmbeddedConfigOverride`: `OlricEmbeddedConfigOverride(instance string, cfg *olricconfig.Config)` (ideal for custom Memberlist discovery plugins, DMap eviction/memory limits, or custom hashers)
+- `olric.OlricTLSConfigProvider`: `OlricTLSConfig(instance string) *tls.Config`
+
+### Operational Notes
+- **Key Safety**: Olric's `ramblock` engine stores key length in a single byte (`uint8`, max 255 bytes). Empty keys, keys longer than 255 bytes, and keys starting with `"ol:sha256:"` are deterministically hashed (`ol:sha256:<hex>`) consistently across all operations.
+- **Expiration & Backfill Clamping**: Positive sub-millisecond TTLs are normalized up to `1ms` for `PX`. `Get` and `GetMany` convert Olric's Unix-millisecond expiry timestamps into remaining TTLs for accurate L1 backfill clamping; entries whose expiry has already elapsed are treated as misses.
+- **Generation Isolation**: Configure `metaDmap` when you enable LRU eviction or memory limits on your primary data `dmap` in Olric so namespace generation counters remain isolated in a non-evicting DMap.
+- **Native Pub/Sub Invalidation**: `Store` implements `NativePubSubProvider` (`PubSub() messaging.PubSub`) using Olric's cluster-wide `PUBLISH`/`SUBSCRIBE`. Under default `invalidation.mode: AUTO`, caches backed by Olric automatically propagate L1 invalidations across all peers without requiring an external message broker.
+
+---
+
 ## Implementing a Custom `L2Store`
 
 To integrate any other remote store (e.g., Hazelcast, DynamoDB, SQL, custom RPC), implement `L2Store` and register a qualified `L2StoreEngine` provider on a Rays `Configuration` Beam (matching the built-in drivers):

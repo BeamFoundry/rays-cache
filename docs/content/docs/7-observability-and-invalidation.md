@@ -95,16 +95,16 @@ rays:
 
 ## 4. Cross-Instance L1 Invalidation (`InvalidationBus` & `rays/pkg/messaging`)
 
-When multiple application instances each maintain a local L1 cache in front of a shared database or L2 store, an instance mutating or clearing data broadcasts an `InvalidationEvent` on a **best-effort** basis so peer instances can evict their stale L1 entries. Note that publication errors are logged without failing the cache mutation (even under `FAIL_CLOSED`), and native Redis/Valkey Pub/Sub delivery is at-most-once — peers may therefore retain stale L1 entries after a mutation until TTL/TTI expiry or a subsequent invalidation.
+When multiple application instances each maintain a local L1 cache in front of a shared database or L2 store, an instance mutating or clearing data broadcasts an `InvalidationEvent` on a **best-effort** basis so peer instances can evict their stale L1 entries. Note that publication errors are logged without failing the cache mutation (even under `FAIL_CLOSED`), and native Redis/Valkey/Olric Pub/Sub delivery is at-most-once — peers may therefore retain stale L1 entries after a mutation until TTL/TTI expiry or a subsequent invalidation.
 
 ### Built-in Transport Resolution (`invalidation.mode`)
 
-`rays-cache` provides a single generic `cache.MessagingInvalidationBus` built on top of `rays/pkg/messaging.PubSub` (`WithBroadcast()` + `WithSubscriberID(instanceID)`). Both native L2 Pub/Sub drivers (Redis, Valkey) and external Rays messaging brokers (`messaging.MessagingProvider`, e.g., `rays-windmill`) share this same transport layer.
+`rays-cache` provides a single generic `cache.MessagingInvalidationBus` built on top of `rays/pkg/messaging.PubSub` (`WithBroadcast()` + `WithSubscriberID(instanceID)`). Both native L2 Pub/Sub drivers (Redis, Valkey, Olric) and external Rays messaging brokers (`messaging.MessagingProvider`, e.g., `rays-windmill`) share this same transport layer.
 
 | Mode | Resolution Behavior |
 | :--- | :--- |
-| `AUTO` *(default)* | 1. Custom `InvalidationBus` Beam if registered → 2. L2 store `NativePubSubProvider` (Redis/Valkey; skipped for `L1Only` caches) → 3. Rays `messaging.MessagingProvider` (`invalidation.broker`) → 4. Disabled gracefully if none is available |
-| `NATIVE` | Requires an attached L2 store implementing `NativePubSubProvider` (Redis/Valkey); fails fast with `CacheConfigurationError` on Memcached or `L1Only` caches |
+| `AUTO` *(default)* | 1. Custom `InvalidationBus` Beam if registered → 2. L2 store `NativePubSubProvider` (Redis/Valkey/Olric; skipped for `L1Only` caches) → 3. Rays `messaging.MessagingProvider` (`invalidation.broker`) → 4. Disabled gracefully if none is available |
+| `NATIVE` | Requires an attached L2 store implementing `NativePubSubProvider` (Redis/Valkey/Olric); fails fast with `CacheConfigurationError` on Memcached or `L1Only` caches |
 | `MESSAGING` | Requires a Rays `messaging.MessagingProvider` Beam and resolves `invalidation.broker` (default `"default"`); fails fast with `CacheConfigurationError` if absent |
 | `NONE` | Disables cross-instance invalidation for the cache |
 

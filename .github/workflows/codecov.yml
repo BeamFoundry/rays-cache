@@ -22,7 +22,7 @@ jobs:
       - name: Initialize workspace for multi-module tests
         run: |
           if [ ! -f go.work ]; then
-            go work init . ./pkg/l2/drivers/redis ./pkg/l2/drivers/valkey ./pkg/l2/drivers/memcache ./pkg/contrib/otel
+            go work init . ./pkg/l2/drivers/redis ./pkg/l2/drivers/valkey ./pkg/l2/drivers/memcache ./pkg/l2/drivers/olric ./pkg/contrib/otel
           fi
 
       - name: Run tests with 100% coverage enforcement
@@ -33,4 +33,4 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           slug: BeamFoundry/rays-cache
-          files: coverprofile.out,pkg/l2/drivers/redis/coverprofile.out,pkg/l2/drivers/valkey/coverprofile.out,pkg/l2/drivers/memcache/coverprofile.out,pkg/contrib/otel/coverprofile.out
+          files: coverprofile.out,pkg/l2/drivers/redis/coverprofile.out,pkg/l2/drivers/valkey/coverprofile.out,pkg/l2/drivers/memcache/coverprofile.out,pkg/l2/drivers/olric/coverprofile.out,pkg/contrib/otel/coverprofile.out
