@@ -6,7 +6,7 @@ require (
 	github.com/BeamFoundry/rays v0.6.0-rc.2
 	github.com/BeamFoundry/rays-cache v0.0.0-20261224171842-a920c3ee8da7 // x-release-please-version
 	github.com/onsi/ginkgo/v2 v2.40.2
-	github.com/onsi/gomega v1.47.4
+	github.com/onsi/gomega v1.47.6
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
