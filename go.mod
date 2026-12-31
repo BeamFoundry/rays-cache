@@ -7,7 +7,7 @@ require (
 	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/google/uuid v1.6.0
 	github.com/onsi/ginkgo/v2 v2.40.2
-	github.com/onsi/gomega v1.47.4
+	github.com/onsi/gomega v1.47.6
 	github.com/timandy/routine v1.1.6
 	github.com/vmihailenco/msgpack/v5 v5.4.1
 )
