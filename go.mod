@@ -3,7 +3,7 @@ module github.com/BeamFoundry/rays-cache
 go 1.27.2
 
 require (
-	github.com/BeamFoundry/rays v0.6.0-rc.2
+	github.com/BeamFoundry/rays v0.6.0-rc.5
 	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/google/uuid v1.6.0
 	github.com/onsi/ginkgo/v2 v2.40.2
